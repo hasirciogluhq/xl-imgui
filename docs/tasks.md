@@ -6,9 +6,7 @@ Updated 2026-12-30. Stages are in [plan.md](plan.md).
 
 - The package is on GitHub (`hasirciogluhq/xl-imgui`). CI passes on Linux and Windows, the parity check included.
 - On `main`: part of the draw list, the mouse part of `IO`, the xl-window backend, the complete Metal renderer,
-  the stb ports, `examples/shapes.xl` and the tests.
-- In the working tree, not committed: the font system and text drawing, with the embedded fonts, and text in the
-  example.
+  the stb ports, the font system and text drawing with the embedded fonts, `examples/shapes.xl` and the tests.
 - Checked on macOS: `xl test`, `test/parity/run.sh` (4 tests equal to C++, `text.xl` also with `-O3`),
   `test/metal/renderer.xl` with Metal API validation, and the example for 300 headless frames.
 - release-please has opened the pull request for 0.1.0. It has not been merged: the plan puts 0.1.0 at stage 4.
