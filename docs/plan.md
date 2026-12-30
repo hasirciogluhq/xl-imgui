@@ -23,11 +23,17 @@ The reference is `imgui/`, a plain nested clone (not a submodule) of the `master
 | 1 | Math, vectors, hash, storage. |
 | 2 | stb (truetype, rectpack, textedit), font atlas, draw list. |
 | 3 | Context, input, ID, window, layout. |
-| 4 | First vertical slice: button, text, software renderer, xl-window, Metal. A clickable window on Mac, release v0.1.0. |
+| 4 | First vertical slice: button, text, software renderer, xl-window, Metal. A clickable window on Mac, release v1.0.0-rc.1. |
 | 5 | The remaining widgets. |
 | 6 | Tables, navigation, ini. |
 | 7 | The full demo. |
 | 8 | OpenGL3, D3D11, benchmarks and optimization. |
+
+## Releases
+
+**Decided by the owner:** the first releases are v1 release candidates, at the fitting moment. The first one is
+`v1.0.0-rc.1` (the xlang repositories start at `rc.1`), at the end of stage 4: merge the pull request of
+release-please then. `xl` never picks an rc by itself, so a user has to name the version.
 
 ## Backends
 
