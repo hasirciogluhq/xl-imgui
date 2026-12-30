@@ -1,6 +1,8 @@
-// ImTextureData and ImTextureRef of imgui.h: how the library asks a renderer to create, update and destroy textures.
+// ImTextureData and ImTextureRef of imgui.h: how the library asks a renderer to create, update and destroy textures,
+// with the queue of updates from imgui_draw.cpp.
 
 from "std" import assert, Vec
+from "../core/types" import minI, maxI
 
 /// ImTextureID_Invalid.
 export const TEXTURE_ID_INVALID: u64 = 0
@@ -25,6 +27,8 @@ export class TextureData {
     uniqueId: i32
     status: TextureStatus
     backendUserData: *void
+    /// For a queue between threads: a texture it refers to is not destroyed.
+    queueUserData: *void
     /// What draw commands carry. The renderer sets it.
     texId: u64
     format: TextureFormat
@@ -56,14 +60,17 @@ export class TextureData {
         self.status = TextureStatus.WantCreate
         self.width = width
         self.height = height
-        self.bytesPerPixel = format == TextureFormat.RGBA32 ? 4 : 1
-        for _ in 0..width * height * self.bytesPerPixel { self.pixels.push(0) }
+        self.bytesPerPixel = textureDataGetFormatBytesPerPixel(format)
+        self.useColors = false
+        local size = (width * height * self.bytesPerPixel) as usize
+        self.pixels.reserve(size)
+        for _ in 0..size { self.pixels.push(0) }
         self.usedRect = TextureRect { x: 0, y: 0, w: 0, h: 0 }
         self.updateRect = TextureRect { x: 0xFFFF, y: 0xFFFF, w: 0, h: 0 }
     }
 
     fn destroyPixels(self) {
-        self.pixels.clear()
+        self.pixels = Vec<u8>()
         self.useColors = false
     }
 
@@ -95,8 +102,97 @@ export fn sameTexture(a: TextureRef, b: TextureRef) -> bool { return a.texData =
 /// ImTextureRef::GetTexID.
 export fn texIdOf(ref: TextureRef) -> u64 { return ref.texData != nil ? ref.texData.texId : ref.texId }
 
+/// ImTextureDataGetFormatBytesPerPixel.
+export fn textureDataGetFormatBytesPerPixel(format: TextureFormat) -> i32 {
+    return format == TextureFormat.RGBA32 ? 4 : 1
+}
+
+/// ImTextureDataUpdateNewFrame: once a frame. It forgets the honored updates and moves a texture that is to be destroyed
+/// along. True when it can be deleted.
+export fn textureDataUpdateNewFrame(tex: *TextureData) -> bool {
+    local removeFromList = false
+    if tex.status == TextureStatus.OK {
+        tex.updates.clear()
+        tex.updateRect = TextureRect { x: 0xFFFF, y: 0xFFFF, w: 0, h: 0 }
+    }
+
+    // `wantDestroyNextFrame` stays set, to tell a planned destroy from one of the renderer. The pixels are not destroyed
+    // yet: the renderer may still copy them.
+    if tex.wantDestroyNextFrame && tex.status != TextureStatus.Destroyed && tex.status != TextureStatus.WantDestroy {
+        tex.status = TextureStatus.WantDestroy
+    }
+
+    // The renderer never saw it.
+    if tex.status == TextureStatus.WantDestroy && tex.texId == TEXTURE_ID_INVALID && tex.backendUserData == nil
+        && tex.queueUserData == nil {
+        tex.status = TextureStatus.Destroyed
+    }
+
+    if tex.status == TextureStatus.Destroyed {
+        assert!(tex.texId == TEXTURE_ID_INVALID && tex.backendUserData == nil,
+            "Backend set texture Status to Destroyed but did not clear TexID/BackendUserData!")
+        assert!(tex.queueUserData == nil, "Texture queue set Status to Destroyed but did not clear QueueUserData!")
+        if tex.wantDestroyNextFrame {
+            removeFromList = true
+        } else {
+            tex.status = TextureStatus.WantCreate          // the renderer freed it: create it again
+        }
+    }
+
+    // The renderer may wait some frames, for rendering in flight.
+    if tex.status == TextureStatus.WantDestroy { tex.unusedFrames += 1 }
+
+    return removeFromList
+}
+
+/// ImTextureDataQueueUpload: the pixels of this rectangle changed.
+export fn textureDataQueueUpload(tex: *TextureData, x: i32, y: i32, w: i32, h: i32) {
+    assert!(tex.status != TextureStatus.WantDestroy && tex.status != TextureStatus.Destroyed)
+    assert!(x >= 0 && x <= 0xFFFF && y >= 0 && y <= 0xFFFF && w >= 0 && x + w <= 0x10000 && h >= 0 && y + h <= 0x10000)
+
+    local req = TextureRect { x: x as u16, y: y as u16, w: w as u16, h: h as u16 }
+    local newX1 = maxI(tex.updateRect.w == 0 ? 0 : tex.updateRect.x as i32 + tex.updateRect.w as i32,
+        req.x as i32 + req.w as i32)
+    local newY1 = maxI(tex.updateRect.h == 0 ? 0 : tex.updateRect.y as i32 + tex.updateRect.h as i32,
+        req.y as i32 + req.h as i32)
+    tex.updateRect.x = minI(tex.updateRect.x as i32, req.x as i32) as u16
+    tex.updateRect.y = minI(tex.updateRect.y as i32, req.y as i32) as u16
+    tex.updateRect.w = (newX1 - tex.updateRect.x as i32) as u16
+    tex.updateRect.h = (newY1 - tex.updateRect.y as i32) as u16
+    tex.usedRect.x = minI(tex.usedRect.x as i32, req.x as i32) as u16
+    tex.usedRect.y = minI(tex.usedRect.y as i32, req.y as i32) as u16
+    tex.usedRect.w = (maxI(tex.usedRect.x as i32 + tex.usedRect.w as i32, req.x as i32 + req.w as i32)
+        - tex.usedRect.x as i32) as u16
+    tex.usedRect.h = (maxI(tex.usedRect.y as i32 + tex.usedRect.h as i32, req.y as i32 + req.h as i32)
+        - tex.usedRect.y as i32) as u16
+
+    // A texture that is still to be created takes all its pixels then.
+    if tex.status == TextureStatus.OK || tex.status == TextureStatus.WantUpdates {
+        tex.status = TextureStatus.WantUpdates
+        tex.updates.push(req)
+    }
+}
+
 #if test
 from "std" import assert
+
+@test fn aDestroyedTextureLeavesAfterTheRendererHonorsIt() {
+    local tex = TextureData()
+    tex.create(TextureFormat.Alpha8, 8, 8)
+    tex.setTexId(3)
+    tex.setStatus(TextureStatus.OK)
+    textureDataQueueUpload(&tex, 1, 2, 3, 4)
+    textureDataQueueUpload(&tex, 0, 4, 2, 4)
+    assert!(tex.status == TextureStatus.WantUpdates && tex.updates.length() == 2)
+    assert!(tex.updateRect.x == 0 && tex.updateRect.y == 2 && tex.updateRect.w == 4 && tex.updateRect.h == 6)
+
+    tex.wantDestroyNextFrame = true
+    assert!(!textureDataUpdateNewFrame(&tex))
+    assert!(tex.status == TextureStatus.WantDestroy && tex.unusedFrames == 1)
+    tex.setTexId(TEXTURE_ID_INVALID)
+    tex.setStatus(TextureStatus.Destroyed)
+    assert!(textureDataUpdateNewFrame(&tex))
+}
 
 @test fn destroyedWithoutARequestIsAskedForAgain() {
     local tex = TextureData()

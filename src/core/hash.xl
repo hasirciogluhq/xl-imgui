@@ -1,0 +1,22 @@
+// ImHashData of imgui.cpp.
+
+from "hash_table" import CRC32_TABLE
+
+/// ImGuiID.
+export type ID = u32
+
+/// The CRC32c of `size` bytes, as ImHashData.
+export fn hashData(data: *u8, size: usize, seed: ID = 0) -> ID {
+    local crc: u32 = ~seed
+    for i in 0..size { crc = (crc >> 8) ^ CRC32_TABLE[((crc & 0xFF) ^ data[i] as u32) as usize] }
+    return ~crc
+}
+
+#if test
+from "std" import assert
+
+@test fn theHashIsCrc32c() {
+    local text = "123456789"
+    assert!(hashData(text.ptr as *u8, text.len) == 0xE3069283)
+}
+#endif

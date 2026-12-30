@@ -22,3 +22,4 @@ jobs:
         xl run test/parity/draw.xl | diff test/parity/draw.golden -
         xl run test/parity/rectpack.xl | diff test/parity/rectpack.golden -
         xl run test/parity/truetype.xl | diff test/parity/truetype.golden -
+        xl run test/parity/text.xl | diff test/parity/text.golden -

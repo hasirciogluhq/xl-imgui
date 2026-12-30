@@ -1,0 +1,165 @@
+// The decompression of the embedded fonts, from imgui_draw.cpp: stb_decompress (from stb.h by Sean Barrett, public
+// domain) and the base85 of binary_to_compressed_c. The data of the fonts is in font_data_*.xl.
+//
+// As in the original, the input is trusted: only the writes are checked against the output.
+
+from "std" import assert
+from "std/mem" import memcpy
+
+/// stb_decompress_length: the size of the data a stream holds.
+export fn stbDecompressLength(input: *u8) -> u32 {
+    return (input[8] as u32 << 24) + (input[9] as u32 << 16) + (input[10] as u32 << 8) + input[11] as u32
+}
+
+/// Where a stream is written to, with its bounds. The original keeps it in globals.
+struct Output {
+    dout: usize
+    barrierOutB: usize
+    barrierOutE: usize
+    barrierInB: usize
+}
+
+/// stb__match: copies from the output written before, byte by byte, as the two may overlap.
+fn stbMatch(out: *Output, data: usize, length: u32) {
+    assert!(out.dout + length as usize <= out.barrierOutE)
+    if data < out.barrierOutB {
+        out.dout = out.barrierOutE + 1
+        return
+    }
+    local source = data as *u8
+    local target = out.dout as *u8
+    for i in 0..length { target[i] = source[i] }
+    out.dout += length as usize
+}
+
+/// stb__lit: copies from the input.
+fn stbLit(out: *Output, data: usize, length: u32) {
+    assert!(out.dout + length as usize <= out.barrierOutE)
+    if data < out.barrierInB {
+        out.dout = out.barrierOutE + 1
+        return
+    }
+    memcpy(out.dout as *void, data as *void, length as usize)
+    out.dout += length as usize
+}
+
+fn in2(i: *u8, x: usize) -> u32 { return (i[x] as u32 << 8) + i[x + 1] as u32 }
+fn in3(i: *u8, x: usize) -> u32 { return (i[x] as u32 << 16) + in2(i, x + 1) }
+fn in4(i: *u8, x: usize) -> u32 { return (i[x] as u32 << 24) + in3(i, x + 1) }
+
+/// stb_decompress_token: the next token of the stream; returns how far it went, 0 at the end.
+fn stbDecompressToken(out: *Output, i: *u8) -> usize {
+    local at = i as usize
+    local first = i[0]
+    if first >= 0x20 {
+        // Short runs first.
+        if first >= 0x80 {
+            stbMatch(out, out.dout - i[1] as usize - 1, first as u32 - 0x80 + 1)
+            return 2
+        }
+        if first >= 0x40 {
+            stbMatch(out, out.dout - (in2(i, 0) - 0x4000 + 1) as usize, i[2] as u32 + 1)
+            return 3
+        }
+        stbLit(out, at + 1, first as u32 - 0x20 + 1)
+        return (1 + (first as u32 - 0x20 + 1)) as usize
+    }
+    if first >= 0x18 {
+        stbMatch(out, out.dout - (in3(i, 0) - 0x180000 + 1) as usize, i[3] as u32 + 1)
+        return 4
+    }
+    if first >= 0x10 {
+        stbMatch(out, out.dout - (in3(i, 0) - 0x100000 + 1) as usize, in2(i, 3) + 1)
+        return 5
+    }
+    if first >= 0x08 {
+        stbLit(out, at + 2, in2(i, 0) - 0x0800 + 1)
+        return (2 + (in2(i, 0) - 0x0800 + 1)) as usize
+    }
+    if first == 0x07 {
+        stbLit(out, at + 3, in2(i, 1) + 1)
+        return (3 + (in2(i, 1) + 1)) as usize
+    }
+    if first == 0x06 {
+        stbMatch(out, out.dout - (in3(i, 1) + 1) as usize, i[4] as u32 + 1)
+        return 5
+    }
+    if first == 0x04 {
+        stbMatch(out, out.dout - (in3(i, 1) + 1) as usize, in2(i, 4) + 1)
+        return 6
+    }
+    return 0
+}
+
+fn stbAdler32(adler32: u32, buffer: *u8, buflen: u32) -> u32 {
+    local mod: u64 = 65521
+    local s1: u64 = (adler32 & 0xffff) as u64
+    local s2: u64 = (adler32 >> 16) as u64
+    local blocklen: u32 = buflen % 5552
+
+    local at: usize = 0
+    while buflen != 0 {
+        for i in 0..blocklen {
+            s1 += buffer[at] as u64
+            s2 += s1
+            at += 1
+        }
+
+        s1 %= mod
+        s2 %= mod
+        buflen -= blocklen
+        blocklen = 5552
+    }
+    return (s2 << 16) as u32 + s1 as u32
+}
+
+/// stb_decompress: `output` holds `stbDecompressLength(input)` bytes. Returns that length, or 0 for a broken stream.
+export fn stbDecompress(output: *u8, input: *u8, length: u32) -> u32 {
+    local i = input as usize
+    if in4(input, 0) != 0x57bC0000 { return 0 }
+    if in4(input, 4) != 0 { return 0 }               // a stream above 4 GB
+    local olen = stbDecompressLength(input)
+    local out = Output {
+        dout: output as usize,
+        barrierOutB: output as usize,
+        barrierOutE: output as usize + olen as usize,
+        barrierInB: i,
+    }
+    i += 16
+
+    while true {
+        local at = i as *u8
+        local used = stbDecompressToken(&out, at)
+        if used == 0 {
+            if at[0] == 0x05 && at[1] == 0xfa {
+                assert!(out.dout == output as usize + olen as usize)
+                if stbAdler32(1, output, olen) != in4(at, 2) { return 0 }
+                return olen
+            }
+            assert!(false, "stb_decompress: a broken stream")
+            return 0
+        }
+        i += used
+        assert!(out.dout <= output as usize + olen as usize)
+    }
+    return 0
+}
+
+fn decode85Byte(c: u8) -> u32 { return c >= b'\\' ? c as u32 - 36 : c as u32 - 35 }
+
+/// Decode85: five characters give four bytes. `src` comes in groups of five.
+export fn decode85(src: str, dst: *u8) {
+    assert!(src.len % 5 == 0, "base85: the length is not a multiple of 5")
+    local at: usize = 0
+    local out: usize = 0
+    while at < src.len {
+        local tmp = decode85Byte(src[at]) + 85 * (decode85Byte(src[at + 1]) + 85 * (decode85Byte(src[at + 2])
+            + 85 * (decode85Byte(src[at + 3]) + 85 * decode85Byte(src[at + 4]))))
+        dst[out] = (tmp & 0xFF) as u8
+        dst[out + 1] = ((tmp >> 8) & 0xFF) as u8
+        dst[out + 2] = ((tmp >> 16) & 0xFF) as u8
+        dst[out + 3] = ((tmp >> 24) & 0xFF) as u8
+        at += 5
+        out += 4
+    }
+}

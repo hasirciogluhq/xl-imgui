@@ -1,6 +1,6 @@
 // The basic types of imgui.h: ImVec2, ImVec4 and the packed color, with the math helpers of imgui_internal.h.
 
-from "std/math" import sqrt
+from "std/math" import sqrt, sin, cos, acos
 
 /// ImVec2.
 export struct Vec2 { x: f32, y: f32 }
@@ -12,6 +12,13 @@ export fn vec2(x: f32, y: f32) -> Vec2 { return Vec2 { x: x, y: y } }
 
 /// IM_COL32_A_MASK.
 export const COL32_A_MASK: u32 = 0xFF000000
+export const COL32_WHITE: u32 = 0xFFFFFFFF
+export const COL32_BLACK_TRANS: u32 = 0
+
+/// FLT_MAX.
+export const FLT_MAX: f32 = 340282346638528859811704183484516925440.0
+/// IM_PI.
+export const PI: f32 = 3.14159265358979323846
 
 /// IM_COL32: red in the lowest byte, alpha in the highest.
 export fn col32(r: u8, g: u8, b: u8, a: u8) -> u32 {
@@ -31,6 +38,42 @@ export fn floorF(f: f32) -> f32 {
 }
 
 export fn sqrtF(x: f32) -> f32 { return sqrt(x as f64) as f32 }
+
+// cosf, sinf and acosf: `std/math` in `f64`, narrowed. The atlas parity test covers the arguments that are used.
+export fn cosF(x: f32) -> f32 { return cos(x as f64) as f32 }
+export fn sinF(x: f32) -> f32 { return sin(x as f64) as f32 }
+export fn acosF(x: f32) -> f32 { return acos(x as f64) as f32 }
+
+/// ImCeil (ceilf), for values that fit an `i32`.
+export fn ceilF(f: f32) -> f32 {
+    local i = f as i32
+    return ((i as f32) < f ? i + 1 : i) as f32
+}
+
+/// ImTrunc and IM_TRUNC.
+export fn truncF(f: f32) -> f32 { return (f as i32) as f32 }
+
+/// IM_ROUND, for positive values only.
+export fn roundF(f: f32) -> f32 { return ((f + 0.5) as i32) as f32 }
+
+export fn clampF(v: f32, mn: f32, mx: f32) -> f32 { return v < mn ? mn : (v > mx ? mx : v) }
+export fn minI(a: i32, b: i32) -> i32 { return a < b ? a : b }
+export fn maxI(a: i32, b: i32) -> i32 { return a >= b ? a : b }
+export fn clampI(v: i32, mn: i32, mx: i32) -> i32 { return v < mn ? mn : (v > mx ? mx : v) }
+
+/// ImIsPowerOfTwo.
+export fn isPowerOfTwo(v: i32) -> bool { return v != 0 && (v & (v - 1)) == 0 }
+
+/// ImUpperPowerOfTwo.
+export fn upperPowerOfTwo(v: i32) -> i32 {
+    v -= 1
+    v |= v >> 1
+    v |= v >> 2
+    v |= v >> 4
+    v |= v >> 8
+    v |= v >> 16
+    return v + 1
+}
 
 /// ImRsqrtPrecise without SSE: the C++ side of the parity test is built with IMGUI_DISABLE_SSE.
 export fn rsqrtPrecise(x: f32) -> f32 { return 1.0 / sqrtF(x) }

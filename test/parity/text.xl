@@ -1,0 +1,838 @@
+// The scenarios of text.cpp, run by this library. The output of both must be the same, byte for byte. It reads the
+// fonts of test/parity/fonts/, so it runs from the root of the project.
+
+from "std" import print, println, format, String, Vec
+from "../../src" import DrawList, DrawListSharedData, DrawVert, FontAtlas, Font, FontBaked, FontConfig, FontGlyph,
+    FontAtlasRect, FontGlyphRangesBuilder, TextureData, TextureStatus, TextureFormat, TEXTURE_ID_INVALID, Vec2, Vec4,
+    Wchar, vec2, col32, FLT_MAX, DRAW_AA_FILL, DRAW_AA_LINES, DRAW_TEXT_NO_PIXEL_SNAP, TEXT_WRAP_KEEP_BLANKS,
+    TEXT_STOP_ON_NEW_LINE, FONT_LOCK_BAKED_SIZES, FONT_NO_LOAD_GLYPHS, FONT_ATLAS_NO_MOUSE_CURSORS,
+    FONT_ATLAS_NO_BAKED_LINES, FONT_ATLAS_NO_BAKED_ROUND_CORNERS, FONT_ATLAS_RECT_ID_INVALID, COL32_WHITE,
+    MOUSE_CURSOR_COUNT, fontAtlasUpdateNewFrame, fontAtlasAddDrawListSharedData, fontAtlasRemoveDrawListSharedData,
+    fontAtlasGetMouseCursorTexData
+from "../../src/draw/font_atlas_build" import fontAtlasBuildMain, fontAtlasBuildClear, fontAtlasTextureRepack
+from "../../src/draw/font_atlas_pack" import fontAtlasTextureBlockFill
+from "../../src/draw/font_text" import textCalcWordWrapNextLineStart, fontCalcWordWrapPositionEx, fontCalcTextSizeEx
+from "../../src/draw/font_data_proggy_clean" import PROGGY_CLEAN
+
+const FONT_ROBOTO: str = "test/parity/fonts/Roboto-Medium.ttf"
+const FONT_PROGGY: str = "test/parity/fonts/ProggyClean.ttf"
+
+/// A number as eight hex digits.
+fn hex(u: u32) -> String {
+    local out = String()
+    for i in 0..8 {
+        local digit = ((u >> (28 - 4 * i as u32)) & 15) as u8
+        out.push(digit < 10 ? b'0' + digit : b'a' + digit - 10)
+    }
+    return out
+}
+
+fn bits(f: f32) -> String {
+    local copy = f
+    return hex(*(&copy as *void as *u32))
+}
+
+fn flag(b: bool) -> i32 { return b ? 1 : 0 }
+
+struct Hash { h: u32 }
+
+impl Hash {
+    static fn create() -> Hash { return Hash { h: 2166136261 } }
+    fn bytes(self: *Hash, data: *void, n: usize) {
+        local p = data as *u8
+        for i in 0..n { self.h = (self.h ^ p[i] as u32) * 16777619 }
+    }
+    fn u32v(self: *Hash, v: u32) {
+        local copy = v
+        self.bytes(&copy as *void, 4)
+    }
+    fn i32v(self: *Hash, v: i32) { self.u32v(v as u32) }
+    fn f32v(self: *Hash, v: f32) {
+        local copy = v
+        self.bytes(&copy as *void, 4)
+    }
+}
+
+class Scene {
+    shared: *DrawListSharedData
+    atlas: *FontAtlas
+    list: *DrawList
+    frame: i32
+
+    fn init(self) {
+        self.shared = new DrawListSharedData()
+        self.shared.initialDrawFlags = DRAW_AA_FILL | DRAW_AA_LINES
+        self.atlas = new FontAtlas()
+        self.list = new DrawList(self.shared)
+        fontAtlasAddDrawListSharedData(self.atlas, self.shared)
+        self.shared.fontAtlas = self.atlas
+        self.list.setPixelDensity(1.0)
+    }
+
+    fn drop(self) {
+        fontAtlasRemoveDrawListSharedData(self.atlas, self.shared)
+        delete self.list
+        delete self.atlas
+        delete self.shared
+    }
+
+    fn newFrame(self, rendererHasTextures: bool = true) {
+        self.frame += 1
+        fontAtlasUpdateNewFrame(self.atlas, self.frame, rendererHasTextures)
+        self.list.resetForNewFrame()
+        self.list.pushTexture(self.atlas.texRef)
+        self.list.pushClipRect(vec2(0.0, 0.0), vec2(1280.0, 800.0))
+    }
+
+    /// What a renderer does with the requests.
+    fn render(self) {
+        for i in 0..self.atlas.texList.length() {
+            local tex: *TextureData = *self.atlas.texList.get(i)
+            if tex.status == TextureStatus.WantCreate {
+                tex.setTexId((tex.uniqueId + 100) as u64)
+                tex.setStatus(TextureStatus.OK)
+            } else if tex.status == TextureStatus.WantUpdates {
+                tex.setStatus(TextureStatus.OK)
+            } else if tex.status == TextureStatus.WantDestroy && tex.unusedFrames > 0 {
+                tex.setTexId(TEXTURE_ID_INVALID)
+                tex.setStatus(TextureStatus.Destroyed)
+            }
+        }
+    }
+}
+
+fn dumpList(name: str, list: *DrawList) {
+    println("list {} cmds {} vtx {} idx {}", name, list.cmdBuffer.length(), list.vtxBuffer.length(),
+        list.idxBuffer.length())
+    for i in 0..list.cmdBuffer.length() {
+        local c = list.cmdBuffer.get(i)
+        println("cmd {} {} {} {} {} {} {} tex {}", bits(c.clipRect.x), bits(c.clipRect.y), bits(c.clipRect.z),
+            bits(c.clipRect.w), c.vtxOffset, c.idxOffset, c.elemCount,
+            c.texRef.texData != nil ? c.texRef.texData.uniqueId : c.texRef.texId as i32)
+    }
+    if list.vtxBuffer.length() <= 48 {
+        for i in 0..list.vtxBuffer.length() {
+            local v = list.vtxBuffer.get(i)
+            println("vtx {} {} {} {} {}", bits(v.pos.x), bits(v.pos.y), bits(v.uv.x), bits(v.uv.y), hex(v.col))
+        }
+    } else {
+        local first: usize = 0
+        while first < list.vtxBuffer.length() {
+            local h = Hash.create()
+            local left = list.vtxBuffer.length() - first
+            h.bytes(list.vtxBuffer.get(first) as *void, (left < 64 ? left : 64) * sizeOf(DrawVert))
+            println("vtxs {} {}", first, hex(h.h))
+            first += 64
+        }
+    }
+    if list.idxBuffer.length() <= 36 {
+        for i in 0..list.idxBuffer.length() { println("idx {}", *list.idxBuffer.get(i)) }
+    } else {
+        local h = Hash.create()
+        h.bytes(list.idxBuffer.get(0) as *void, list.idxBuffer.length() * sizeOf(u16))
+        println("idxs {}", hex(h.h))
+    }
+}
+
+fn dumpAtlas(name: str, atlas: *FontAtlas) {
+    println("atlas {} fonts {} sources {} built {} colors {} scale {} {} white {} {} textures {}", name,
+        atlas.fonts.length(), atlas.sources.length(), flag(atlas.texIsBuilt), flag(atlas.texPixelsUseColors),
+        bits(atlas.texUvScale.x), bits(atlas.texUvScale.y), bits(atlas.texUvWhitePixel.x),
+        bits(atlas.texUvWhitePixel.y), atlas.texList.length())
+    for i in 0..atlas.texList.length() {
+        local t: *TextureData = *atlas.texList.get(i)
+        local havePixels = t.pixels.length() > 0
+        local pixels = Hash.create()
+        if havePixels { pixels.bytes(t.pixels.get(0) as *void, (t.width * t.height * t.bytesPerPixel) as usize) }
+        println("tex {} status {} {}x{} format {} unused {} destroy {} current {} used {} {} {} {} update {} {} {} {} pixels {} {}",
+            t.uniqueId, t.status as i32, t.width, t.height, t.format as i32, t.unusedFrames,
+            flag(t.wantDestroyNextFrame), flag(t == atlas.texData), t.usedRect.x, t.usedRect.y, t.usedRect.w,
+            t.usedRect.h, t.updateRect.x, t.updateRect.y, t.updateRect.w, t.updateRect.h, flag(havePixels),
+            hex(pixels.h))
+        if t.updates.length() > 0 && havePixels {
+            local h = Hash.create()
+            for j in 0..t.updates.length() {
+                local r = *t.updates.get(j)
+                h.u32v(r.x)
+                h.u32v(r.y)
+                h.u32v(r.w)
+                h.u32v(r.h)
+                for y in 0..r.h as i32 {
+                    h.bytes(t.pixelsAt(r.x as i32, r.y as i32 + y) as *void, (r.w as i32 * t.bytesPerPixel) as usize)
+                }
+            }
+            println("updates {} {}", t.updates.length(), hex(h.h))
+        }
+    }
+    local b = atlas.builder
+    if b == nil { return }
+    local rects = Hash.create()
+    local index = Hash.create()
+    local lines = Hash.create()
+    local corners = Hash.create()
+    for i in 0..b.rects.length() {
+        local r = *b.rects.get(i)
+        rects.u32v(r.x)
+        rects.u32v(r.y)
+        rects.u32v(r.w)
+        rects.u32v(r.h)
+    }
+    for i in 0..b.rectsIndex.length() {
+        local e = b.rectsIndex.get(i)
+        index.i32v(e.targetIndex)
+        index.u32v(e.generation)
+        index.i32v(flag(e.isUsed))
+    }
+    for i in 0..b.texUvLines.len {
+        local v = b.texUvLines[i]
+        lines.f32v(v.x)
+        lines.f32v(v.y)
+        lines.f32v(v.z)
+        lines.f32v(v.w)
+    }
+    for i in 0..b.texUvCorners.len {
+        local v = b.texUvCorners[i]
+        corners.f32v(v.x)
+        corners.f32v(v.y)
+        corners.f32v(v.z)
+        corners.f32v(v.w)
+    }
+    println("builder packed {} {} discarded {} {} max {} {} bounds {} {} rects {} {} index {} {} free {} lines {} corners {} ids {} {} {} pool {} discarded {}",
+        b.rectsPackedCount, b.rectsPackedSurface, b.rectsDiscardedCount, b.rectsDiscardedSurface, b.maxRectSizeX,
+        b.maxRectSizeY, b.maxRectBoundsX, b.maxRectBoundsY, b.rects.length(), hex(rects.h), b.rectsIndex.length(),
+        hex(index.h), b.rectsIndexFreeListStart, hex(lines.h), hex(corners.h), b.packIdMouseCursors,
+        b.packIdLinesTexData, b.packIdCornersTexData, b.bakedPool.length(), b.bakedDiscardedCount)
+}
+
+fn hashGlyph(h: *Hash, g: *FontGlyph) {
+    h.u32v(g.codepoint)
+    h.i32v(flag(g.visible))
+    h.i32v(flag(g.colored))
+    h.u32v(g.sourceIdx)
+    h.f32v(g.advanceX)
+    h.f32v(g.x0)
+    h.f32v(g.y0)
+    h.f32v(g.x1)
+    h.f32v(g.y1)
+    h.f32v(g.u0)
+    h.f32v(g.v0)
+    h.f32v(g.u1)
+    h.f32v(g.v1)
+    h.i32v(g.packId)
+}
+
+fn dumpBaked(b: *FontBaked) {
+    local advance = Hash.create()
+    local lookup = Hash.create()
+    for i in 0..b.indexAdvanceX.length() { advance.f32v(*b.indexAdvanceX.get(i)) }
+    for i in 0..b.indexLookup.length() { lookup.u32v(*b.indexLookup.get(i)) }
+    println("baked {} density {} ascent {} descent {} id {} fallback {} {} surface {} destroy {} used {} glyphs {} index {} {} {}",
+        bits(b.size), bits(b.rasterizerDensity), bits(b.ascent), bits(b.descent), hex(b.bakedId), b.fallbackGlyphIndex,
+        bits(b.fallbackAdvanceX), b.metricsTotalSurface, flag(b.wantDestroy), b.lastUsedFrame, b.glyphs.length(),
+        b.indexLookup.length(), hex(advance.h), hex(lookup.h))
+    if b.glyphs.length() <= 12 {
+        for i in 0..b.glyphs.length() {
+            local g = b.glyphs.get(i)
+            println("glyph {} {} {} {} {} {} {} {} {} {} {} {} {} {}", g.codepoint, flag(g.visible), flag(g.colored),
+                g.sourceIdx, bits(g.advanceX), bits(g.x0), bits(g.y0), bits(g.x1), bits(g.y1), bits(g.u0), bits(g.v0),
+                bits(g.u1), bits(g.v1), g.packId)
+        }
+    } else {
+        local first: usize = 0
+        while first < b.glyphs.length() {
+            local h = Hash.create()
+            local i = first
+            while i < b.glyphs.length() && i < first + 32 {
+                hashGlyph(&h, b.glyphs.get(i))
+                i += 1
+            }
+            println("glyphs {} {}", first, hex(h.h))
+            first += 32
+        }
+    }
+}
+
+fn dumpFonts(atlas: *FontAtlas) {
+    for i in 0..atlas.fonts.length() {
+        local f: *Font = *atlas.fonts.get(i)
+        println("font {} flags {} legacy {} density {} fallback {} ellipsis {} auto {} used {} sources {} name {}",
+            f.fontId, f.flags, bits(f.legacySize), bits(f.currentRasterizerDensity), f.fallbackChar, f.ellipsisChar,
+            flag(f.ellipsisAutoBake), f.used8kPagesMap[0], f.sources.length(), f.getDebugName())
+    }
+    if atlas.builder != nil {
+        for n in 0..atlas.builder.bakedPool.length() {
+            local baked: *FontBaked = *atlas.builder.bakedPool.get(n)
+            dumpBaked(baked)
+        }
+    }
+}
+
+fn measure(font: *Font, size: f32, maxWidth: f32, wrapWidth: f32, text: str) {
+    local remaining: usize = 0
+    local s = font.calcTextSizeA(size, maxWidth, wrapWidth, text, &remaining)
+    println("size {} {} {}", bits(s.x), bits(s.y), remaining)
+}
+
+const HELLO: str = "Hello, World! 0123 (){}[] <=> ~^_|"
+const LATIN: str = "Latin-1: \xc3\xa0\xc3\xa9\xc3\xae\xc3\xb5\xc3\xbc \xc3\x84\xc3\x96 \xc2\xa3\xc2\xa5\xc2\xa9\xc2\xae\xc3\x97\xc3\xb7"
+const ODD: str = "missing: \xe4\xb8\xad \xf0\x9f\x98\x80 \x80 \xff \xc3 tab\there\r\nnext\n\nlast \xed\xa0\x80 \xc0\xaf end\xe2\x80"
+const PANGRAM: str = "The quick brown fox jumps over the lazy dog. 0123456789 AV To We \xc3\x80\xc3\x89 \xe2\x80\xa6 \xe2\x82\xac"
+const PARAGRAPH: str = "Word wrapping: aaa bbb, ccc,ddd. eee   fff. ggg! 3.14 and 2,5; \"quoted\"?Yes.\nSupercalifragilisticexpialidocious_and_more_without_blanks   trailing   \n\n\tTabbed\tline.\r\nCJK\xe3\x80\x80space\xe3\x80\x81punct\xe3\x80\x82 end\xe3\x80\x8f|.x.1.y"
+
+fn sceneBitmap() {
+    local s = new Scene()
+    defer delete s
+    local font = s.atlas.addFontDefaultBitmap()
+    s.shared.fontSize = 13.0
+    s.newFrame()
+    s.list.addText(vec2(10.0, 20.0), col32(255, 255, 255, 255), "Hi!")
+    dumpList("bitmap-first", s.list)
+    dumpAtlas("bitmap-first", s.atlas)
+    dumpFonts(s.atlas)
+    s.list.addText(vec2(10.0, 40.0), col32(255, 255, 0, 255), HELLO)
+    s.list.addText(font, 26.0, vec2(10.7, 60.3), col32(0, 255, 255, 200), LATIN)
+    s.list.addText(font, 13.0, vec2(10.0, 100.0), col32(255, 0, 255, 255), ODD)
+    s.list.addText(font, 0.0, vec2(300.0, 100.0), col32(9, 9, 9, 0), "invisible")
+    s.list.addText(font, 0.0, vec2(300.0, 120.0), col32(9, 9, 9, 255), "")
+    s.list.addText(nil, 0.0, vec2(300.0, 140.0), col32(9, 9, 9, 255), "default font and size")
+    dumpList("bitmap", s.list)
+    dumpAtlas("bitmap", s.atlas)
+    dumpFonts(s.atlas)
+    measure(font, 13.0, FLT_MAX, 0.0, HELLO)
+    measure(font, 26.0, FLT_MAX, 0.0, LATIN)
+    measure(font, 13.0, 57.0, 0.0, HELLO)
+    measure(font, 13.0, FLT_MAX, 0.0, ODD)
+    measure(font, 13.0, FLT_MAX, 0.0, "")
+    measure(font, 13.0, FLT_MAX, 0.0, "a\n")
+    measure(font, 13.0, 0.0, 0.0, "abc")
+    s.render()
+
+    s.newFrame()
+    local clip = Vec4 { x: 12.5, y: 22.0, z: 40.0, w: 31.0 }
+    font.renderChar(s.list, 13.0, vec2(10.0, 20.0), col32(1, 2, 3, 255), b'W' as Wchar)
+    font.renderChar(s.list, 26.0, vec2(10.5, 20.5), col32(1, 2, 3, 255), b'g' as Wchar, &clip)
+    font.renderChar(s.list, 13.0, vec2(100.0, 20.0), col32(1, 2, 3, 255), b'W' as Wchar, &clip)
+    font.renderChar(s.list, 13.0, vec2(10.0, 200.0), col32(1, 2, 3, 255), b'W' as Wchar, &clip)
+    font.renderChar(s.list, 13.0, vec2(10.0, 20.0), col32(1, 2, 3, 255), b' ' as Wchar)
+    s.list.flags |= DRAW_TEXT_NO_PIXEL_SNAP
+    font.renderChar(s.list, 13.0, vec2(10.25, 20.75), col32(1, 2, 3, 255), b'A' as Wchar)
+    s.list.addText(vec2(10.25, 40.75), col32(1, 2, 3, 255), "no snap")
+    dumpList("bitmap-chars", s.list)
+    dumpAtlas("bitmap-frame2", s.atlas)
+    s.render()
+    s.newFrame()
+    dumpAtlas("bitmap-frame3", s.atlas)
+}
+
+fn sceneVector() {
+    local s = new Scene()
+    defer delete s
+    local font = s.atlas.addFontDefault()
+    s.shared.fontSize = 13.0
+    s.newFrame()
+    local sizes: [f32; 7] = [13.0, 16.0, 20.4, 33.0, 40.0, 64.0, 7.0]
+    local y: f32 = 4.0
+    for i in 0..sizes.len {
+        local size = sizes[i]
+        s.list.addText(font, size, vec2(5.3, y), col32(200, 200, 200, 255), PANGRAM)
+        y += size
+        measure(font, size, FLT_MAX, 0.0, PANGRAM)
+    }
+    dumpList("vector", s.list)
+    dumpAtlas("vector", s.atlas)
+    dumpFonts(s.atlas)
+}
+
+fn sceneFiles() {
+    local s = new Scene()
+    defer delete s
+    local roboto = s.atlas.addFontFromFileTtf(FONT_ROBOTO, 16.0)
+
+    local exclude: [Wchar; 5] = [65, 67, 0x00C0, 0x00FF, 0]
+    local merge = FontConfig.create()
+    merge.mergeMode = true
+    merge.glyphExcludeRanges = &exclude[0]
+    merge.glyphOffset = vec2(1.5, 2.25)
+    merge.glyphMinAdvanceX = 9.0
+    merge.glyphMaxAdvanceX = 14.0
+    merge.glyphExtraAdvanceX = 0.5
+    merge.pixelSnapH = true
+    s.atlas.addFontFromFileTtf(FONT_PROGGY, 13.0, &merge)
+
+    local cfg = FontConfig.create()
+    cfg.oversampleH = 3
+    cfg.oversampleV = 2
+    cfg.rasterizerMultiply = 1.6
+    cfg.rasterizerDensity = 2.0
+    cfg.extraSizeScale = 1.2
+    cfg.setName("big")
+    local big = s.atlas.addFontFromFileTtf(FONT_ROBOTO, 32.5, &cfg)
+
+    // Without a fallback character in the source: the glyph is made.
+    local noFallback: [Wchar; 5] = [63, 63, 0xFFFD, 0xFFFD, 0]
+    local bare = FontConfig.create()
+    bare.glyphExcludeRanges = &noFallback[0]
+    local plain = s.atlas.addFontFromFileTtf(FONT_ROBOTO, 15.0, &bare)
+
+    s.shared.fontSize = 16.0
+    s.newFrame()
+    s.list.addText(roboto, 16.0, vec2(3.0, 3.0), COL32_WHITE, PANGRAM)
+    s.list.addText(roboto, 16.0, vec2(3.0, 23.0), COL32_WHITE,
+        "ABCD abcd \xc3\x80\xc3\xa9 \xc2\x85 \xef\xbc\x8e \xe4\xb8\xad?!")
+    s.list.addText(big, 32.5, vec2(3.0, 43.0), COL32_WHITE, PANGRAM)
+    s.list.addText(plain, 15.0, vec2(3.0, 80.0), COL32_WHITE, "no \xe4\xb8\xad fallback ? here")
+    dumpList("files", s.list)
+    dumpAtlas("files", s.atlas)
+    dumpFonts(s.atlas)
+    measure(roboto, 16.0, FLT_MAX, 0.0, "ABCD abcd \xc3\x80\xc3\xa9")
+    measure(big, 32.5, FLT_MAX, 0.0, PANGRAM)
+    measure(plain, 15.0, FLT_MAX, 0.0, "no \xe4\xb8\xad fallback ?")
+    s.render()
+
+    // Remapping, queries, locked sizes and another density.
+    s.newFrame()
+    roboto.addRemapCodepoint(b'#' as Wchar, b'@' as Wchar)
+    roboto.addRemapCodepointToGlyphIndex(b'$' as Wchar, 0, 40)
+    roboto.addRemapCodepointToGlyphIndex(b'%' as Wchar, -1, 50)
+    roboto.addRemapCodepoint(0x4E00, b'm' as Wchar)
+    println("in {} {} {} {} {}", flag(roboto.isGlyphInFont(b'#' as Wchar)), flag(roboto.isGlyphInFont(b'$' as Wchar)),
+        flag(roboto.isGlyphInFont(b'%' as Wchar)), flag(roboto.isGlyphInFont(0x4E00)),
+        flag(roboto.isGlyphInFont(0x4E01)))
+    println("unused {} {} {}", flag(roboto.isGlyphRangeUnused(0, 255)), flag(roboto.isGlyphRangeUnused(0x8000, 0x9FFF)),
+        flag(roboto.isGlyphRangeUnused(0xE000, 0xFFFF)))
+    s.list.addText(roboto, 17.0, vec2(3.0, 3.0), COL32_WHITE, "#$% \xe4\xb8\x80 #$%")
+    dumpList("remap", s.list)
+    local baked = roboto.getFontBaked(17.0)
+    println("loaded {} {} {}", flag(baked.isGlyphLoaded(b'#' as Wchar)), flag(baked.isGlyphLoaded(b'q' as Wchar)),
+        flag(baked.isGlyphLoaded(0x4E01)))
+    local advanceQ = baked.getCharAdvance(b'q' as Wchar)
+    local advanceMissing = baked.getCharAdvance(0x4E01)
+    local advanceHash = baked.getCharAdvance(b'#' as Wchar)
+    println("advance {} {} {}", bits(advanceQ), bits(advanceMissing), bits(advanceHash))
+    local missing = flag(baked.findGlyphNoFallback(0x4E01) != nil)
+    println("nofallback {} {}", missing, flag(baked.findGlyphNoFallback(b'z' as Wchar) != nil))
+    roboto.flags |= FONT_LOCK_BAKED_SIZES
+    local asked: [f32; 5] = [8.0, 16.0, 16.6, 25.0, 90.0]
+    for i in 0..asked.len { println("closest {} {}", bits(asked[i]), bits(roboto.getFontBaked(asked[i]).size)) }
+    println("density {}", bits(roboto.getFontBaked(16.0, 2.0).rasterizerDensity))
+    big.flags |= FONT_NO_LOAD_GLYPHS
+    s.list.addText(big, 20.0, vec2(3.0, 100.0), COL32_WHITE, "no glyphs")
+    dumpList("locked", s.list)
+    dumpAtlas("locked", s.atlas)
+    dumpFonts(s.atlas)
+}
+
+fn sceneWrap() {
+    local s = new Scene()
+    defer delete s
+    local roboto = s.atlas.addFontFromFileTtf(FONT_ROBOTO, 18.0)
+    local proggy = s.atlas.addFontDefaultBitmap()
+    s.shared.fontSize = 18.0
+    s.newFrame()
+    local widths: [f32; 7] = [1.0, 20.0, 33.0, 60.0, 100.0, 237.5, 2000.0]
+    local end = PARAGRAPH.len
+    local fonts: [*Font; 2] = [roboto, proggy]
+    for i in 0..fonts.len {
+        local font = fonts[i]
+        for j in 0..widths.len {
+            local width = widths[j]
+            local size: f32 = font == roboto ? 18.0 : 13.0
+            // Every line.
+            print("wrap {}", bits(width))
+            local p: usize = 0
+            while p < end {
+                local eol = p + font.calcWordWrapPosition(size, PARAGRAPH[p..], width)
+                print(" {}", eol)
+                p = textCalcWordWrapNextLineStart(PARAGRAPH, eol, 0)
+            }
+            print("\nkeep")
+            p = 0
+            while p < end {
+                local eol = p + fontCalcWordWrapPositionEx(font, size, PARAGRAPH[p..], width, TEXT_WRAP_KEEP_BLANKS)
+                print(" {}", eol)
+                p = textCalcWordWrapNextLineStart(PARAGRAPH, eol, TEXT_WRAP_KEEP_BLANKS)
+            }
+            println("")
+            measure(font, size, FLT_MAX, width, PARAGRAPH)
+            local flags: [u32; 2] = [TEXT_WRAP_KEEP_BLANKS, TEXT_STOP_ON_NEW_LINE]
+            for k in 0..flags.len {
+                local remaining: usize = 0
+                local offset = Vec2 {}
+                local r = fontCalcTextSizeEx(font, size, FLT_MAX, width, PARAGRAPH, 90, flags[k], &remaining, &offset)
+                println("ex {} {} {} {} {}", bits(r.x), bits(r.y), remaining, bits(offset.x), bits(offset.y))
+            }
+        }
+    }
+    s.list.addText(roboto, 18.0, vec2(5.0, 5.0), COL32_WHITE, PARAGRAPH, 100.0)
+    s.list.addText(proggy, 13.0, vec2(205.0, 5.0), COL32_WHITE, PARAGRAPH, 60.0)
+    s.list.addText(roboto, 27.0, vec2(405.0, 5.0), COL32_WHITE, PARAGRAPH, 237.5)
+    roboto.renderText(s.list, 18.0, vec2(5.0, 400.0), COL32_WHITE, Vec4 { x: 0.0, y: 0.0, z: 640.0, w: 800.0 },
+        PARAGRAPH, 120.0, TEXT_WRAP_KEEP_BLANKS)
+    dumpList("wrap", s.list)
+    dumpAtlas("wrap", s.atlas)
+    dumpFonts(s.atlas)
+}
+
+fn sceneClip() {
+    local s = new Scene()
+    defer delete s
+    local roboto = s.atlas.addFontFromFileTtf(FONT_ROBOTO, 14.0)
+    s.shared.fontSize = 14.0
+    s.newFrame()
+    local lines = String()
+    for i in 0..700 {
+        local line = format("line {} of the long text, {}\n", i, i * 7919)
+        lines.append(line.asStr())
+    }
+
+    s.list.pushClipRect(vec2(20.0, 30.0), vec2(120.0, 75.0), true)
+    s.list.addText(vec2(5.0, 2.0), COL32_WHITE, PARAGRAPH)
+    s.list.addText(vec2(5.0, -40.0), COL32_WHITE, PARAGRAPH)
+    s.list.addText(roboto, 14.0, vec2(5.0, -100.0), COL32_WHITE, PARAGRAPH, 90.0)
+    s.list.addText(vec2(5.0, 76.0), COL32_WHITE, "below the clip rectangle")
+    s.list.addText(vec2(500.0, 40.0), COL32_WHITE, "right of the clip rectangle")
+    s.list.addText(vec2(5.0, -5000.0), COL32_WHITE, lines.asStr())
+    s.list.popClipRect()
+    dumpList("clip", s.list)
+
+    local fine: [Vec4; 3] = [
+        Vec4 { x: 20.5, y: 33.25, z: 119.0, w: 71.5 },
+        Vec4 { x: 0.0, y: 0.0, z: 40.0, w: 20.0 },
+        Vec4 { x: 100.0, y: 50.0, z: 90.0, w: 40.0 },
+    ]
+    for i in 0..fine.len {
+        local rect = fine[i]
+        s.list.addText(roboto, 21.0, vec2(12.0, 27.0), COL32_WHITE, PARAGRAPH, 0.0, &rect)
+        s.list.addText(roboto, 21.0, vec2(12.0, 27.0), COL32_WHITE, PARAGRAPH, 70.0, &rect)
+    }
+    dumpList("fine-clip", s.list)
+
+    // Above 10000 bytes the last visible line is found first.
+    s.newFrame()
+    s.list.addText(vec2(5.0, -3000.0), COL32_WHITE, lines.asStr())
+    s.list.addText(vec2(5.0, 700.0), COL32_WHITE, lines.asStr())
+    dumpList("long", s.list)
+    dumpAtlas("long", s.atlas)
+}
+
+fn sceneGrowth() {
+    local s = new Scene()
+    defer delete s
+    s.atlas.texMinWidth = 256
+    local roboto = s.atlas.addFontFromFileTtf(FONT_ROBOTO, 13.0)
+    s.shared.fontSize = 13.0
+    dumpAtlas("growth-0", s.atlas)
+    local sizes: [f32; 9] = [13.0, 18.0, 24.0, 32.0, 48.0, 70.0, 96.0, 20.0, 27.0]
+    for i in 0..sizes.len {
+        s.newFrame()
+        s.list.addText(vec2(1.0, 1.0), COL32_WHITE, "before")
+        // The glyphs are not loaded: the texture grows while the text is drawn.
+        s.list.addText(roboto, sizes[i], vec2(3.0, 30.0), COL32_WHITE, PANGRAM)
+        s.list.addText(vec2(1.0, 500.0), COL32_WHITE, "after")
+        local name = format("growth-{}", i + 1)
+        dumpList(name.asStr(), s.list)
+        dumpAtlas(name.asStr(), s.atlas)
+        s.render()
+    }
+    dumpFonts(s.atlas)
+
+    // Above 128 pixels the measure loads advances only.
+    s.newFrame()
+    measure(roboto, 200.0, FLT_MAX, 0.0, "Measure only: AVgj")
+    dumpFonts(s.atlas)
+    dumpAtlas("advance-only", s.atlas)
+    s.list.addText(roboto, 200.0, vec2(0.0, 0.0), COL32_WHITE, "AV")
+    roboto.getFontBaked(30.0).loadNoRenderOnLayout = true
+    measure(roboto, 30.0, FLT_MAX, 0.0, "quiet")
+    s.list.addText(roboto, 30.0, vec2(0.0, 300.0), COL32_WHITE, "quiet")
+    dumpList("big", s.list)
+    dumpAtlas("big", s.atlas)
+    dumpFonts(s.atlas)
+    s.render()
+
+    // Old sizes are dropped, the rest is packed again.
+    for i in 0..3 {
+        s.newFrame()
+        s.list.addText(roboto, 13.0, vec2(1.0, 1.0), COL32_WHITE, "still used")
+        s.render()
+    }
+    s.atlas.compactCache()
+    s.list.addText(roboto, 13.0, vec2(1.0, 20.0), COL32_WHITE, "after compact")
+    dumpList("compact", s.list)
+    dumpAtlas("compact", s.atlas)
+    dumpFonts(s.atlas)
+    s.render()
+    for i in 0..2 {
+        s.newFrame()
+        s.list.addText(roboto, 13.0, vec2(1.0, 1.0), COL32_WHITE, "collected")
+        dumpAtlas("compact-next", s.atlas)
+        dumpFonts(s.atlas)
+        s.render()
+    }
+    s.atlas.compactCache()
+    dumpAtlas("compact-again", s.atlas)
+}
+
+fn sceneCustom() {
+    local s = new Scene()
+    defer delete s
+    local roboto = s.atlas.addFontFromFileTtf(FONT_ROBOTO, 15.0)
+    s.shared.fontSize = 15.0
+    s.newFrame()
+    s.render()
+    s.newFrame()
+    local ids: [i32; 40] = [0; 40]
+    for i in 0..40 {
+        local r = FontAtlasRect {}
+        ids[i as usize] = s.atlas.addCustomRect(10 + i * 7 % 60, 5 + i * 13 % 40, &r)
+        fontAtlasTextureBlockFill(s.atlas.texData, r.x as i32, r.y as i32, r.w as i32, r.h as i32,
+            col32(i as u8, 100, 200, 255))
+    }
+    dumpAtlas("custom", s.atlas)
+    local i: usize = 0
+    while i < 40 {
+        local r = FontAtlasRect {}
+        local found = flag(s.atlas.getCustomRect(ids[i], &r))
+        println("rect {} {} {} {} {} {} {} {} {} {}", ids[i], found, r.x, r.y, r.w, r.h, bits(r.uv0.x),
+            bits(r.uv0.y), bits(r.uv1.x), bits(r.uv1.y))
+        i += 3
+    }
+    i = 0
+    while i < 40 {
+        s.atlas.removeCustomRect(ids[i])
+        i += 2
+    }
+    local first = flag(s.atlas.getCustomRect(ids[0], nil))
+    local second = flag(s.atlas.getCustomRect(ids[1], nil))
+    println("removed {} {} {}", first, second, flag(s.atlas.getCustomRect(FONT_ATLAS_RECT_ID_INVALID, nil)))
+    for n in 0..6 { println("reused {}", s.atlas.addCustomRect(8, 8)) }
+    dumpAtlas("custom-removed", s.atlas)
+    s.atlas.compactCache()
+    dumpAtlas("custom-compact", s.atlas)
+    i = 1
+    while i < 40 {
+        local r = FontAtlasRect {}
+        local found = flag(s.atlas.getCustomRect(ids[i], &r))
+        println("rect {} {} {} {} {} {}", ids[i], found, r.x, r.y, r.w, r.h)
+        i += 8
+    }
+    for cursor in -1..MOUSE_CURSOR_COUNT + 1 {
+        local offset = Vec2 {}
+        local size = Vec2 {}
+        local border: [Vec2; 2] = [Vec2 {}; 2]
+        local fill: [Vec2; 2] = [Vec2 {}; 2]
+        local found = fontAtlasGetMouseCursorTexData(s.atlas, cursor, &offset, &size, &border, &fill)
+        print("cursor {} {}", cursor, flag(found))
+        if found {
+            local values: [Vec2; 6] = [offset, size, border[0], border[1], fill[0], fill[1]]
+            for k in 0..values.len { print(" {} {}", bits(values[k].x), bits(values[k].y)) }
+        }
+        println("")
+    }
+
+    // A made ellipsis.
+    s.render()
+    s.newFrame()
+    roboto.ellipsisChar = 0x0085
+    roboto.ellipsisAutoBake = true
+    s.list.addText(roboto, 22.0, vec2(3.0, 3.0), COL32_WHITE, "wait\xc2\x85 and\xc2\x85")
+    dumpList("ellipsis", s.list)
+    dumpAtlas("ellipsis", s.atlas)
+    dumpFonts(s.atlas)
+    s.render()
+
+    // A repack into a texture that is too small is undone, and the atlas grows instead.
+    s.newFrame()
+    fontAtlasTextureRepack(s.atlas, 128, 64)
+    s.list.addText(vec2(3.0, 3.0), COL32_WHITE, "undone")
+    dumpList("undone", s.list)
+    dumpAtlas("undone", s.atlas)
+    dumpFonts(s.atlas)
+    s.render()
+
+    // With much discarded, room is made by packing again at the same size.
+    s.newFrame()
+    local bigIds: [i32; 64] = [0; 64]
+    for n in 0..64 {
+        bigIds[n as usize] = s.atlas.addCustomRect(100, 30)
+        if n % 3 != 0 { s.atlas.removeCustomRect(bigIds[n as usize]) }
+    }
+    println("big {} {} {}", bigIds[0], bigIds[1], bigIds[63])
+    s.list.addText(vec2(3.0, 3.0), COL32_WHITE, "packed again")
+    dumpList("packed-again", s.list)
+    dumpAtlas("packed-again", s.atlas)
+    dumpFonts(s.atlas)
+}
+
+fn sceneFormats() {
+    for variant in 0..3 {
+        local s = new Scene()
+        defer delete s
+        if variant != 1 { s.atlas.texDesiredFormat = TextureFormat.Alpha8 }
+        if variant != 0 {
+            s.atlas.flags = FONT_ATLAS_NO_MOUSE_CURSORS | FONT_ATLAS_NO_BAKED_LINES | FONT_ATLAS_NO_BAKED_ROUND_CORNERS
+            s.atlas.texGlyphPadding = 0
+        }
+        local cfg = FontConfig.create()
+        cfg.rasterizerMultiply = 0.6
+        local font = s.atlas.addFontFromFileTtf(FONT_ROBOTO, 19.0, &cfg)
+        s.shared.fontSize = 19.0
+        s.newFrame()
+        s.list.addText(vec2(3.0, 3.0), COL32_WHITE, PANGRAM)
+        dumpList("format", s.list)
+        dumpAtlas("format", s.atlas)
+        s.render()
+        s.newFrame()
+        fontAtlasTextureRepack(s.atlas, 512, 256)
+        font.ellipsisChar = 0x0085
+        font.ellipsisAutoBake = true
+        s.list.addText(font, 30.0, vec2(3.0, 3.0), COL32_WHITE, "x\xc2\x85y")
+        dumpList("format-repacked", s.list)
+        dumpAtlas("format-repacked", s.atlas)
+        dumpFonts(s.atlas)
+    }
+}
+
+/// The encoder of binary_to_compressed_c -base85.
+fn encode85(data: *u8, size: usize) -> String {
+    local out = String()
+    local i: usize = 0
+    while i < size {
+        local d: u32 = 0
+        local k: usize = 0
+        while k < 4 && i + k < size {
+            d |= data[i + k] as u32 << (8 * k) as u32
+            k += 1
+        }
+        for n in 0..5 {
+            local x = (d % 85) + 35
+            out.push((x >= b'\\' as u32 ? x + 1 : x) as u8)
+            d /= 85
+        }
+        i += 4
+    }
+    return out
+}
+
+fn sceneLifecycle() {
+    local s = new Scene()
+    defer delete s
+    local base85 = encode85(&PROGGY_CLEAN[0], PROGGY_CLEAN.len)
+    local first = s.atlas.addFontFromMemoryCompressedBase85Ttf(base85.asStr(), 13.0)
+    local second = s.atlas.addFontFromFileTtf(FONT_ROBOTO, 17.0)
+    s.shared.fontSize = 13.0
+    s.newFrame()
+    s.list.addText(vec2(3.0, 3.0), COL32_WHITE, "base85")
+    s.list.addText(second, 17.0, vec2(3.0, 23.0), COL32_WHITE, "second")
+    dumpList("base85", s.list)
+    dumpAtlas("base85", s.atlas)
+    dumpFonts(s.atlas)
+    s.render()
+
+    s.newFrame()
+    s.atlas.removeFont(first)
+    println("current {}", flag(s.shared.font == second))
+    s.list.addText(vec2(3.0, 3.0), COL32_WHITE, "removed the first")
+    dumpList("removed", s.list)
+    dumpAtlas("removed", s.atlas)
+    dumpFonts(s.atlas)
+    s.render()
+
+    s.newFrame()
+    s.atlas.clearFonts()
+    println("cleared {} {} {}", flag(s.shared.font == nil), s.atlas.fonts.length(), bits(s.shared.fontSize))
+    dumpAtlas("cleared-fonts", s.atlas)
+    local third = s.atlas.addFontDefaultVector()
+    s.shared.fontSize = 13.0
+    s.list.addText(third, 13.0, vec2(3.0, 3.0), COL32_WHITE, "added again")
+    dumpList("added-again", s.list)
+    dumpAtlas("added-again", s.atlas)
+    dumpFonts(s.atlas)
+    s.render()
+
+    s.atlas.clear()
+    dumpAtlas("clear", s.atlas)
+    fontAtlasBuildMain(s.atlas)     // with the default font
+    s.newFrame()
+    s.shared.fontSize = 13.0        // clearFonts() cleared it
+    s.list.addText(vec2(3.0, 3.0), COL32_WHITE, "rebuilt")
+    dumpList("rebuilt", s.list)
+    dumpAtlas("rebuilt", s.atlas)
+    dumpFonts(s.atlas)
+    s.render()
+
+    fontAtlasBuildClear(s.atlas)
+    dumpAtlas("build-clear", s.atlas)
+    dumpFonts(s.atlas)
+}
+
+/// A renderer without texture support: everything is loaded at once.
+fn sceneLegacy() {
+    local ranges: [Wchar; 5] = [0x0020, 0x007F, 0x0400, 0x045F, 0]
+    local s = new Scene()
+    defer delete s
+    s.atlas.addFontDefaultBitmap()
+    s.atlas.addFontFromFileTtf(FONT_ROBOTO, 20.0, nil, &ranges[0])
+    fontAtlasBuildMain(s.atlas)
+    s.shared.fontSize = 13.0
+    dumpAtlas("legacy", s.atlas)
+    dumpFonts(s.atlas)
+    s.render()
+    s.newFrame(false)
+    local second: *Font = *s.atlas.fonts.get(1)
+    s.list.addText(second, 20.0, vec2(3.0, 3.0), COL32_WHITE,
+        "\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82, legacy")
+    dumpList("legacy", s.list)
+    dumpAtlas("legacy-frame", s.atlas)
+}
+
+fn printRanges(name: str, ranges: *Wchar) {
+    local h = Hash.create()
+    local n: usize = 0
+    while ranges[n] != 0 {
+        h.u32v(ranges[n])
+        n += 1
+    }
+    println("ranges {} {} {}", name, n, hex(h.h))
+}
+
+fn sceneRanges() {
+    local atlas = new FontAtlas()
+    defer delete atlas
+    printRanges("default", atlas.getGlyphRangesDefault())
+    printRanges("greek", atlas.getGlyphRangesGreek())
+    printRanges("korean", atlas.getGlyphRangesKorean())
+    printRanges("japanese", atlas.getGlyphRangesJapanese())
+    printRanges("chinese-full", atlas.getGlyphRangesChineseFull())
+    printRanges("chinese-common", atlas.getGlyphRangesChineseSimplifiedCommon())
+    printRanges("cyrillic", atlas.getGlyphRangesCyrillic())
+    printRanges("thai", atlas.getGlyphRangesThai())
+    printRanges("vietnamese", atlas.getGlyphRangesVietnamese())
+
+    local builder = new FontGlyphRangesBuilder()
+    defer delete builder
+    builder.addText(PANGRAM)
+    builder.addText(ODD)
+    builder.addRanges(atlas.getGlyphRangesThai())
+    builder.addChar(0xFFFF)
+    local out = Vec<Wchar>()
+    builder.buildRanges(&out)
+    print("built")
+    for c in out { print(" {}", *c) }
+    println("")
+}
+
+@entry fn main() -> i32 {
+    sceneBitmap()
+    sceneVector()
+    sceneFiles()
+    sceneWrap()
+    sceneClip()
+    sceneGrowth()
+    sceneCustom()
+    sceneFormats()
+    sceneLifecycle()
+    sceneLegacy()
+    sceneRanges()
+    return 0
+}

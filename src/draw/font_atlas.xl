@@ -1,0 +1,440 @@
+// ImFontAtlas of imgui.h: the public part, from imgui_draw.cpp. The atlas owns the fonts and one texture that holds
+// their glyphs, the white pixel, the mouse cursors and the baked lines. It is filled on demand; building and packing are
+// in font_atlas_build.xl and font_atlas_pack.xl.
+//
+// There is no context yet. What it does for the atlas is in core/fonts.xl, or is done by the program: add the lists that
+// draw text with `fontAtlasAddDrawListSharedData`, and call `fontAtlasUpdateNewFrame` once a frame.
+
+from "std" import assert, println, String, Vec, fsReadAllString
+from "std/mem" import allocate, free, memcpy
+from "../core/types" import Vec2
+from "../core/text" import Wchar
+from "list" import DrawListSharedData
+from "texture" import TextureData, TextureRef, TextureFormat, TEXTURE_ID_INVALID
+from "font_config" import FontConfig, FontAtlasRect, FontAtlasRectId, FONT_ATLAS_RECT_ID_INVALID, FONT_NO_LOAD_ERROR,
+    FONT_NO_LOAD_GLYPHS, FONT_IMPLICIT_REF_SIZE
+from "font_internal" import FontAtlasBuilder, FontLoader
+from "font" import Font
+from "font_atlas_build" import fontAtlasBuildInit, fontAtlasBuildDestroy, fontAtlasBuildSetupFontLoader,
+    fontAtlasBuildNotifySetFont, fontAtlasBuildUpdatePointers, fontAtlasFontSourceInit, fontAtlasFontSourceAddToFont,
+    fontAtlasFontDestroySourceData, fontAtlasFontDestroyOutput, fontAtlasFontDiscardBakes, fontAtlasTextureCompact
+from "font_atlas_pack" import fontAtlasPackAddRect, fontAtlasPackGetRect, fontAtlasPackGetRectSafe,
+    fontAtlasPackDiscardRect, fontAtlasTextureBlockQueueUpload
+from "font_default" import stbDecompressLength, stbDecompress, decode85
+from "font_data_proggy_clean" import PROGGY_CLEAN
+from "font_data_proggy_forever" import PROGGY_FOREVER
+from "font_ranges" import glyphRangesDefault, glyphRangesGreek, glyphRangesKorean, glyphRangesJapanese,
+    glyphRangesChineseFull, glyphRangesChineseSimplifiedCommon, glyphRangesCyrillic, glyphRangesThai,
+    glyphRangesVietnamese
+
+export class FontAtlas {
+    // Input.
+    flags: u32
+    /// RGBA32, or Alpha8 for a renderer that takes it.
+    texDesiredFormat: TextureFormat
+    /// Pixels between the rectangles. 0 when the renderer does not filter.
+    texGlyphPadding: i32
+    /// Powers of two.
+    texMinWidth: i32
+    texMinHeight: i32
+    texMaxWidth: i32
+    texMaxHeight: i32
+    userData: *void
+
+    // Output. The texture may change at any time: read it again, with the coordinates, when it is used.
+    texRef: TextureRef
+    /// The current texture.
+    texData: *TextureData
+
+    // Internal.
+    /// Every texture that the renderer may still know; `texData` is the last one. Owned.
+    texList: Vec<*TextureData>
+    /// Set for a frame of a renderer without texture support: nothing may change.
+    locked: bool
+    /// The renderer takes texture updates, so glyphs are loaded on demand.
+    rendererHasTextures: bool
+    texIsBuilt: bool
+    texPixelsUseColors: bool
+    /// 1 / the size of the texture.
+    texUvScale: Vec2
+    texUvWhitePixel: Vec2
+    /// Owned.
+    fonts: Vec<*Font>
+    sources: Vec<FontConfig>
+    texNextUniqueId: i32
+    fontNextUniqueId: u32
+    /// The draw lists that use the atlas.
+    drawListSharedDatas: Vec<*DrawListSharedData>
+    builder: *FontAtlasBuilder
+    /// stb_truetype when nil at the first build.
+    fontLoader: *FontLoader
+    fontLoaderName: str
+    fontLoaderData: *void
+    fontLoaderFlags: u32
+    /// How many contexts use it.
+    refCount: i32
+
+    fn init(self) {
+        self.texDesiredFormat = TextureFormat.RGBA32
+        self.texGlyphPadding = 1
+        self.texMinWidth = 512
+        self.texMinHeight = 128
+        self.texMaxWidth = 8192
+        self.texMaxHeight = 8192
+        self.texRef = TextureRef { texData: nil, texId: TEXTURE_ID_INVALID }
+        // Assumed false: a program may build the atlas before anything told it about the renderer.
+        self.rendererHasTextures = false
+        self.texNextUniqueId = 1
+        self.fontNextUniqueId = 1
+    }
+
+    /// The renderer must have destroyed its textures, or not use them again.
+    fn drop(self) {
+        assert!(!self.locked, "Cannot modify a locked ImFontAtlas!")
+        self.rendererHasTextures = false
+        self.clearFonts()
+        self.clearTexData()
+        for i in 0..self.texList.length() {
+            local tex: *TextureData = *self.texList.get(i)
+            delete tex
+        }
+        self.texList.clear()
+        self.texData = nil
+    }
+
+    /// Fonts and textures. Not in the middle of a frame.
+    fn clear(self) {
+        local backup = self.rendererHasTextures
+        self.rendererHasTextures = false
+        self.clearFonts()
+        self.clearTexData()
+        self.rendererHasTextures = backup
+    }
+
+    fn clearFonts(self) {
+        assert!(!self.locked, "Cannot modify a locked ImFontAtlas!")
+        for i in 0..self.fonts.length() {
+            fontAtlasBuildNotifySetFont(self as *FontAtlas, *self.fonts.get(i), nil)
+        }
+        fontAtlasBuildDestroy(self as *FontAtlas)
+        self.clearInputData()
+        for i in 0..self.fonts.length() {
+            local font: *Font = *self.fonts.get(i)
+            delete font
+        }
+        self.fonts.clear()
+        self.texIsBuilt = false
+        for i in 0..self.drawListSharedDatas.length() {
+            local shared: *DrawListSharedData = *self.drawListSharedDatas.get(i)
+            if shared.fontAtlas == self {
+                shared.font = nil
+                shared.fontSize = 0.0
+                shared.fontScale = 0.0
+            }
+        }
+    }
+
+    /// The sources with their data. The fonts stay, without new glyphs.
+    fn clearInputData(self) {
+        assert!(!self.locked, "Cannot modify a locked ImFontAtlas!")
+        for i in 0..self.fonts.length() { fontAtlasFontDestroyOutput(self as *FontAtlas, *self.fonts.get(i)) }
+        for i in 0..self.sources.length() {
+            fontAtlasFontDestroySourceData(self as *FontAtlas, self.sources.get(i))
+        }
+        for i in 0..self.fonts.length() {
+            local font: *Font = *self.fonts.get(i)
+            font.sources.clear()
+            font.flags |= FONT_NO_LOAD_GLYPHS
+        }
+        self.sources.clear()
+    }
+
+    /// The CPU copy of the pixels. Not for a renderer with texture support.
+    fn clearTexData(self) {
+        assert!(!self.locked, "Cannot modify a locked ImFontAtlas!")
+        assert!(!self.rendererHasTextures, "Not supported for dynamic atlases, but you may call Clear().")
+        for i in 0..self.texList.length() {
+            local tex: *TextureData = *self.texList.get(i)
+            tex.destroyPixels()
+        }
+    }
+
+    fn compactCache(self) { fontAtlasTextureCompact(self as *FontAtlas) }
+
+    fn setFontLoader(self, fontLoader: *FontLoader) { fontAtlasBuildSetupFontLoader(self as *FontAtlas, fontLoader) }
+
+    /// Copies the config. The first source of a font makes it; with `mergeMode` the source is added to the font before.
+    /// Nil when the data is not a font.
+    fn addFont(self, fontCfgIn: *FontConfig) -> *Font {
+        assert!(!self.locked, "Cannot modify a locked ImFontAtlas!")
+        assert!((fontCfgIn.fontData != nil && fontCfgIn.fontDataSize > 0) || fontCfgIn.fontLoader != nil)
+        assert!(fontCfgIn.rasterizerDensity > 0.0, "Is ImFontConfig struct correctly initialized?")
+        if fontCfgIn.glyphOffset.x != 0.0 || fontCfgIn.glyphOffset.y != 0.0 || fontCfgIn.glyphMinAdvanceX != 0.0
+            || fontCfgIn.glyphMaxAdvanceX != FontConfig.create().glyphMaxAdvanceX {
+            assert!(fontCfgIn.sizePixels != 0.0, "Specifying glyph offset/advances requires a reference size.")
+        }
+
+        if self.builder == nil { fontAtlasBuildInit(self as *FontAtlas) }
+
+        local isFirstFont = self.fonts.length() == 0
+        local font: *Font = nil
+        if !fontCfgIn.mergeMode {
+            font = new Font()
+            font.fontId = self.fontNextUniqueId
+            self.fontNextUniqueId += 1
+            font.flags = fontCfgIn.flags
+            font.legacySize = fontCfgIn.sizePixels
+            font.currentRasterizerDensity = fontCfgIn.rasterizerDensity
+            self.fonts.push(font)
+        } else {
+            assert!(self.fonts.length() > 0, "Cannot use MergeMode for the first font!")
+            font = fontCfgIn.dstFont != nil ? fontCfgIn.dstFont : *self.fonts.last()
+            // The loader data of a baked changes its size.
+            fontAtlasFontDiscardBakes(self as *FontAtlas, font, 0)
+        }
+
+        self.sources.push(*fontCfgIn)
+        local fontCfg = self.sources.last()
+        if fontCfg.dstFont == nil { fontCfg.dstFont = font }
+        font.sources.push(fontCfg)
+        fontAtlasBuildUpdatePointers(self as *FontAtlas)   // the pointers moved when `sources` grew
+
+        if fontCfg.glyphExcludeRanges != nil {
+            local ranges = fontCfg.glyphExcludeRanges
+            local size: usize = 0
+            while ranges[size] != 0 { size += 1 }
+            assert!((size & 1) == 0, "GlyphExcludeRanges[] size must be multiple of two!")
+            assert!(size <= 64, "GlyphExcludeRanges[] size must be small!")
+            local copy = allocate((size + 1) * sizeOf(Wchar), alignOf(Wchar))
+            memcpy(copy, ranges as *void, (size + 1) * sizeOf(Wchar))
+            fontCfg.glyphExcludeRanges = copy as *Wchar
+        }
+        if fontCfg.fontLoader != nil {
+            assert!(fontCfg.fontLoader.fontSrcGetGlyphIndexFromCodepoint != nil
+                && fontCfg.fontLoader.fontBakedLoadGlyph != nil)
+            assert!(fontCfg.fontLoader.loaderInit == nil && fontCfg.fontLoader.loaderShutdown == nil)
+        }
+        // A source with a reference size cannot be merged into a font without one.
+        if fontCfgIn.mergeMode && fontCfgIn.sizePixels > 0.0 {
+            assert!((font.flags & FONT_IMPLICIT_REF_SIZE) == 0,
+                "Cannot use MergeMode with an explicit reference size for a font with an implicit one!")
+        }
+        assert!(fontCfg.fontLoaderData == nil)
+
+        if !fontAtlasFontSourceInit(self as *FontAtlas, fontCfg) {
+            fontAtlasFontDestroySourceData(self as *FontAtlas, fontCfg)
+            self.sources.pop()
+            font.sources.pop()
+            if !fontCfgIn.mergeMode {
+                delete font
+                self.fonts.pop()
+            }
+            return nil
+        }
+        fontAtlasFontSourceAddToFont(self as *FontAtlas, font, fontCfg)
+
+        if isFirstFont {
+            fontAtlasBuildNotifySetFont(self as *FontAtlas, nil, font)
+            self.builder.loadedFontDefaultAsVector = -1
+        }
+        return font
+    }
+
+    /// The embedded font: the vector one or the bitmap one, by `fontAtlasHeuristicShouldUseDefaultVectorFont`.
+    fn addFontDefault(self, fontCfg: *FontConfig = nil) -> *Font {
+        local useVectorFont = fontAtlasHeuristicShouldUseDefaultVectorFont(self as *FontAtlas)
+        local font = useVectorFont ? self.addFontDefaultVector(fontCfg) : self.addFontDefaultBitmap(fontCfg)
+        if self.fonts.length() == 1 { self.builder.loadedFontDefaultAsVector = useVectorFont ? 1 : 0 }
+        return font
+    }
+
+    /// The embedded ProggyClean.ttf, made for 13 pixels, without oversampling.
+    fn addFontDefaultBitmap(self, fontCfgTemplate: *FontConfig = nil) -> *Font {
+        local fontCfg = fontCfgTemplate != nil ? *fontCfgTemplate : FontConfig.create()
+        if fontCfgTemplate == nil { fontCfg.pixelSnapH = true }        // no scaling below a pixel
+        if fontCfg.sizePixels <= 0.0 {
+            fontCfg.sizePixels = 13.0       // the reference of `glyphOffset`, and the size of an old renderer
+            fontCfg.flags |= FONT_IMPLICIT_REF_SIZE
+        }
+        if fontCfg.name[0] == 0 { fontCfg.setName("ProggyClean.ttf") }
+        fontCfg.ellipsisChar = 0x0085
+        fontCfg.glyphOffset.y += 1.0 * (fontCfg.sizePixels / 13.0)     // one pixel down for each 13
+
+        return self.addFontFromMemoryCompressedTtf(&PROGGY_CLEAN[0] as *void, PROGGY_CLEAN.len as i32,
+            fontCfg.sizePixels, &fontCfg)
+    }
+
+    /// The embedded part of ProggyForever: like ProggyClean, but it scales well.
+    fn addFontDefaultVector(self, fontCfgTemplate: *FontConfig = nil) -> *Font {
+        local fontCfg = fontCfgTemplate != nil ? *fontCfgTemplate : FontConfig.create()
+        if fontCfgTemplate == nil { fontCfg.pixelSnapH = true }        // as ProggyClean
+        if fontCfg.sizePixels <= 0.0 {
+            fontCfg.sizePixels = 13.0
+            fontCfg.flags |= FONT_IMPLICIT_REF_SIZE
+        }
+        if fontCfg.name[0] == 0 { fontCfg.setName("ProggyForever.ttf") }
+        fontCfg.extraSizeScale *= 1.015                                 // match ProggyClean
+        fontCfg.glyphOffset.y += 0.5 * (fontCfg.sizePixels / 16.0)
+
+        return self.addFontFromMemoryCompressedTtf(&PROGGY_FOREVER[0] as *void, PROGGY_FOREVER.len as i32,
+            fontCfg.sizePixels, &fontCfg)
+    }
+
+    /// Nil, with a message unless `FONT_NO_LOAD_ERROR` is set, when the file cannot be read.
+    fn addFontFromFileTtf(self, filename: str, sizePixels: f32 = 0.0, fontCfgTemplate: *FontConfig = nil,
+        glyphRanges: *Wchar = nil) -> *Font {
+        assert!(!self.locked, "Cannot modify a locked ImFontAtlas!")
+        local path = String(filename)
+        local file = fsReadAllString(path.cstr())
+        local dataSize = file.length()
+        if dataSize == 0 {
+            if fontCfgTemplate == nil || (fontCfgTemplate.flags & FONT_NO_LOAD_ERROR) == 0 {
+                println("imgui: could not load font file '{}'", filename)
+            }
+            return nil
+        }
+        local data = allocate(dataSize, 16)
+        memcpy(data, file.asStr().ptr as *void, dataSize)
+        local fontCfg = fontCfgTemplate != nil ? *fontCfgTemplate : FontConfig.create()
+        if fontCfg.name[0] == 0 {
+            // The file name, without its directories.
+            local start = filename.len
+            while start > 0 && filename[start - 1] != b'/' && filename[start - 1] != b'\\' { start -= 1 }
+            fontCfg.setName(filename[start..])
+        }
+        return self.addFontFromMemoryTtf(data, dataSize as i32, sizePixels, &fontCfg, glyphRanges)
+    }
+
+    /// The atlas takes `fontData`, which must come from `allocate` of std/mem, unless `fontDataOwnedByAtlas` of the
+    /// config is false. It must stay as long as the atlas.
+    fn addFontFromMemoryTtf(self, fontData: *void, fontDataSize: i32, sizePixels: f32 = 0.0,
+        fontCfgTemplate: *FontConfig = nil, glyphRanges: *Wchar = nil) -> *Font {
+        assert!(!self.locked, "Cannot modify a locked ImFontAtlas!")
+        local fontCfg = fontCfgTemplate != nil ? *fontCfgTemplate : FontConfig.create()
+        assert!(fontCfg.fontData == nil)
+        assert!(fontDataSize > 100, "Incorrect value for font_data_size!")
+        fontCfg.fontData = fontData as *u8
+        fontCfg.fontDataSize = fontDataSize
+        fontCfg.sizePixels = sizePixels > 0.0 ? sizePixels : fontCfg.sizePixels
+        if glyphRanges != nil { fontCfg.glyphRanges = glyphRanges }
+        return self.addFont(&fontCfg)
+    }
+
+    /// Data compressed with stb_compress, which the caller keeps.
+    fn addFontFromMemoryCompressedTtf(self, compressedFontData: *void, compressedFontDataSize: i32,
+        sizePixels: f32 = 0.0, fontCfgTemplate: *FontConfig = nil, glyphRanges: *Wchar = nil) -> *Font {
+        local compressed = compressedFontData as *u8
+        local decompressedSize = stbDecompressLength(compressed)
+        local decompressed = allocate(decompressedSize as usize, 16)
+        stbDecompress(decompressed as *u8, compressed, compressedFontDataSize as u32)
+
+        local fontCfg = fontCfgTemplate != nil ? *fontCfgTemplate : FontConfig.create()
+        assert!(fontCfg.fontData == nil)
+        fontCfg.fontDataOwnedByAtlas = true
+        return self.addFontFromMemoryTtf(decompressed, decompressedSize as i32, sizePixels, &fontCfg, glyphRanges)
+    }
+
+    /// Compressed data in the base85 of binary_to_compressed_c, which the caller keeps.
+    fn addFontFromMemoryCompressedBase85Ttf(self, compressedFontDataBase85: str, sizePixels: f32 = 0.0,
+        fontCfg: *FontConfig = nil, glyphRanges: *Wchar = nil) -> *Font {
+        local compressedSize = ((compressedFontDataBase85.len + 4) / 5) * 4
+        local compressed = allocate(compressedSize, 4)
+        decode85(compressedFontDataBase85, compressed as *u8)
+        local font = self.addFontFromMemoryCompressedTtf(compressed, compressedSize as i32, sizePixels, fontCfg,
+            glyphRanges)
+        free(compressed)
+        return font
+    }
+
+    fn removeFont(self, font: *Font) {
+        assert!(!self.locked, "Cannot modify a locked ImFontAtlas!")
+
+        fontAtlasFontDestroyOutput(self as *FontAtlas, font)
+        for i in 0..font.sources.length() { fontAtlasFontDestroySourceData(self as *FontAtlas, *font.sources.get(i)) }
+        local srcN: usize = 0
+        while srcN < self.sources.length() {
+            if self.sources.get(srcN).dstFont == font {
+                self.sources.remove(srcN)
+            } else {
+                srcN += 1
+            }
+        }
+
+        local removed = false
+        for i in 0..self.fonts.length() {
+            if *self.fonts.get(i) == font {
+                self.fonts.remove(i)
+                removed = true
+                break
+            }
+        }
+        assert!(removed)
+
+        fontAtlasBuildUpdatePointers(self as *FontAtlas)
+
+        // Told before the delete: the pointer is only compared.
+        local newCurrentFont: *Font = self.fonts.length() == 0 ? nil : *self.fonts.get(0)
+        fontAtlasBuildNotifySetFont(self as *FontAtlas, font, newCurrentFont)
+
+        font.ownerAtlas = nil
+        delete font
+    }
+
+    /// Reserves a rectangle to draw into. `FONT_ATLAS_RECT_ID_INVALID` when it does not fit.
+    fn addCustomRect(self, width: i32, height: i32, outR: *FontAtlasRect = nil) -> FontAtlasRectId {
+        assert!(width > 0 && width <= 0xFFFF)
+        assert!(height > 0 && height <= 0xFFFF)
+
+        if self.builder == nil { fontAtlasBuildInit(self as *FontAtlas) }
+
+        local id = fontAtlasPackAddRect(self as *FontAtlas, width, height, nil)
+        if id == FONT_ATLAS_RECT_ID_INVALID { return FONT_ATLAS_RECT_ID_INVALID }
+        if outR != nil { self.getCustomRect(id, outR) }
+
+        if self.rendererHasTextures {
+            local r = fontAtlasPackGetRect(self as *FontAtlas, id)
+            fontAtlasTextureBlockQueueUpload(self as *FontAtlas, self.texData, r.x as i32, r.y as i32, r.w as i32,
+                r.h as i32)
+        }
+        return id
+    }
+
+    /// Its pixels stay until the texture is resized or compacted.
+    fn removeCustomRect(self, id: FontAtlasRectId) {
+        if fontAtlasPackGetRectSafe(self as *FontAtlas, id) == nil { return }
+        fontAtlasPackDiscardRect(self as *FontAtlas, id)
+    }
+
+    /// Where the rectangle is in the current texture. False for an id that is not there.
+    fn getCustomRect(self, id: FontAtlasRectId, outR: *FontAtlasRect) -> bool {
+        local r = fontAtlasPackGetRectSafe(self as *FontAtlas, id)
+        if r == nil { return false }
+        assert!(self.texData.width > 0 && self.texData.height > 0)
+        if outR == nil { return true }
+        outR.x = r.x
+        outR.y = r.y
+        outR.w = r.w
+        outR.h = r.h
+        outR.uv0 = Vec2 { x: r.x as f32 * self.texUvScale.x, y: r.y as f32 * self.texUvScale.y }
+        outR.uv1 = Vec2 { x: (r.x as i32 + r.w as i32) as f32 * self.texUvScale.x,
+            y: (r.y as i32 + r.h as i32) as f32 * self.texUvScale.y }
+        return true
+    }
+
+    /// Basic Latin and Latin Supplement. Ranges are only needed for a renderer without texture support.
+    fn getGlyphRangesDefault(self) -> *Wchar { return glyphRangesDefault() }
+    fn getGlyphRangesGreek(self) -> *Wchar { return glyphRangesGreek() }
+    fn getGlyphRangesKorean(self) -> *Wchar { return glyphRangesKorean() }
+    fn getGlyphRangesJapanese(self) -> *Wchar { return glyphRangesJapanese() }
+    fn getGlyphRangesChineseFull(self) -> *Wchar { return glyphRangesChineseFull() }
+    fn getGlyphRangesChineseSimplifiedCommon(self) -> *Wchar { return glyphRangesChineseSimplifiedCommon() }
+    fn getGlyphRangesCyrillic(self) -> *Wchar { return glyphRangesCyrillic() }
+    fn getGlyphRangesThai(self) -> *Wchar { return glyphRangesThai() }
+    fn getGlyphRangesVietnamese(self) -> *Wchar { return glyphRangesVietnamese() }
+}
+
+/// ImFontAtlasHeuristicShouldUseDefaultVectorFont. The original asks the context of the atlas for the size the text will
+/// have, and takes the bitmap font below 15 pixels; without a context it takes the vector font, and there is none yet.
+export fn fontAtlasHeuristicShouldUseDefaultVectorFont(atlas: *FontAtlas) -> bool {
+    return true
+}

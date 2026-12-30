@@ -1,0 +1,135 @@
+// The font types of imgui.h without behaviour of their own: ImFontConfig (with its constructor from imgui_draw.cpp),
+// ImFontGlyph, ImFontAtlasRect and the flags.
+
+from "std" import assert
+from "std/str" import fromC
+from "../core/types" import Vec2, FLT_MAX
+from "../core/text" import Wchar
+from "font" import Font
+from "font_internal" import FontLoader
+
+/// ImFontAtlasFlags.
+export const FONT_ATLAS_NO_POWER_OF_TWO_HEIGHT: u32 = 1 << 0
+export const FONT_ATLAS_NO_MOUSE_CURSORS: u32 = 1 << 1
+/// Anti-aliased lines do not work without the baked textures.
+export const FONT_ATLAS_NO_BAKED_LINES: u32 = 1 << 2
+export const FONT_ATLAS_NO_BAKED_ROUND_CORNERS: u32 = 1 << 3
+
+/// ImFontFlags.
+export const FONT_NO_LOAD_ERROR: u32 = 1 << 1
+export const FONT_NO_LOAD_GLYPHS: u32 = 1 << 2
+/// No new baked sizes and no collection of the current ones.
+export const FONT_LOCK_BAKED_SIZES: u32 = 1 << 3
+export const FONT_IMPLICIT_REF_SIZE: u32 = 1 << 4
+
+/// ImFontAtlasRectId: a rectangle of the atlas. It may move; ask for it again with `getCustomRect`.
+export type FontAtlasRectId = i32
+export const FONT_ATLAS_RECT_ID_INVALID: FontAtlasRectId = -1
+
+/// ImFontAtlasRect: valid for the current texture only.
+export struct FontAtlasRect {
+    x: u16
+    y: u16
+    w: u16
+    h: u16
+    uv0: Vec2
+    uv1: Vec2
+}
+
+/// ImFontGlyph.
+export struct FontGlyph {
+    /// It has its own colors: it is not tinted.
+    colored: bool
+    visible: bool
+    /// Index of the source in the font.
+    sourceIdx: u32
+    codepoint: u32
+    advanceX: f32
+    /// The corners, from the layout position.
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    /// Texture coordinates in the current texture.
+    u0: f32
+    v0: f32
+    u1: f32
+    v1: f32
+    packId: FontAtlasRectId
+}
+
+/// ImFontGlyph().
+export fn newFontGlyph() -> FontGlyph { return FontGlyph { packId: FONT_ATLAS_RECT_ID_INVALID } }
+
+/// ImFontConfig: a source of a font. Make it with `FontConfig.create()`.
+export struct FontConfig {
+    /// NUL-terminated, to tell the fonts apart.
+    name: [u8; 40]
+    /// TTF or OTF data. It must live as long as the atlas uses it.
+    fontData: *u8
+    fontDataSize: i32
+    /// True: the atlas frees the data with `free` of std/mem, so it must come from `allocate`.
+    fontDataOwnedByAtlas: bool
+    /// Merge into the font before.
+    mergeMode: bool
+    /// Align every advance to whole pixels.
+    pixelSnapH: bool
+    /// 0 is automatic: 1 or 2, by the size.
+    oversampleH: i8
+    /// 0 is automatic: 1.
+    oversampleV: i8
+    ellipsisChar: Wchar
+    sizePixels: f32
+    /// Pairs of codepoints, both included, ended by 0. Only for renderers without texture support; not copied.
+    glyphRanges: *Wchar
+    /// Pairs of codepoints that this source does not give, ended by 0. Copied by `addFont`.
+    glyphExcludeRanges: *Wchar
+    glyphOffset: Vec2
+    glyphMinAdvanceX: f32
+    glyphMaxAdvanceX: f32
+    glyphExtraAdvanceX: f32
+    /// Index of the font in a TrueType collection.
+    fontNo: u32
+    fontLoaderFlags: u32
+    rasterizerMultiply: f32
+    rasterizerDensity: f32
+    extraSizeScale: f32
+    flags: u32
+    dstFont: *Font
+    /// Another loader than the one of the atlas.
+    fontLoader: *FontLoader
+    fontLoaderData: *void
+}
+
+impl FontConfig {
+    /// ImFontConfig().
+    static fn create() -> FontConfig {
+        return FontConfig {
+            fontDataOwnedByAtlas: true,
+            extraSizeScale: 1.0,
+            glyphMaxAdvanceX: FLT_MAX,
+            rasterizerMultiply: 1.0,
+            rasterizerDensity: 1.0,
+        }
+    }
+
+    /// A view of `name`.
+    fn nameText(self: *FontConfig) -> str { return fromC(&self.name[0] as *u8) }
+
+    /// The name, cut to 39 bytes.
+    fn setName(self: *FontConfig, name: str) {
+        for i in 0..self.name.len { self.name[i] = i < name.len && i + 1 < self.name.len ? name[i] : 0 }
+    }
+}
+
+#if test
+from "std" import assert
+
+@test fn aNameIsCutToItsBuffer() {
+    local cfg = FontConfig.create()
+    cfg.setName("0123456789012345678901234567890123456789xyz")
+    assert!(cfg.name[38] == b'8' && cfg.name[39] == 0)
+    cfg.setName("a")
+    assert!(cfg.name[0] == b'a' && cfg.name[1] == 0)
+}
+#endif

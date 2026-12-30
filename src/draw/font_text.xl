@@ -1,0 +1,483 @@
+// Text layout and rendering of ImFont, from imgui_draw.cpp: word wrapping, text size, RenderChar and RenderText. A text
+// is a `str`, and a position in it a byte offset: the hot loops read it without a copy.
+
+from "std" import assert
+from "../core/types" import Vec2, Vec4, COL32_A_MASK, truncF, maxF
+from "../core/text" import Wchar, textCharFromUtf8, textCountUtf8BytesFromChar, charIsBlankA
+from "list" import DrawList, DrawVert, DRAW_TEXT_NO_PIXEL_SNAP
+from "font" import Font, FontBaked, fontBakedBuildLoadGlyphAdvanceX
+
+/// ImDrawTextFlags.
+export const TEXT_CPU_FINE_CLIP: u32 = 1 << 0
+export const TEXT_WRAP_KEEP_BLANKS: u32 = 1 << 1
+export const TEXT_STOP_ON_NEW_LINE: u32 = 1 << 2
+
+/// ImWcharClass.
+const CLASS_BLANK: u32 = 0
+const CLASS_PUNCT: u32 = 1
+const CLASS_OTHER: u32 = 2
+
+// Two bits for each character.
+global charClassifierIsSeparator0000: [u32; 8] = [0; 8]      // U+0000 to U+007F
+global charClassifierIsSeparator3000: [u32; 1] = [0; 1]      // U+3000 to U+300F
+
+/// ImTextCalcWordWrapNextLineStart: skips trailing blanks and the line break at `at`.
+export fn textCalcWordWrapNextLineStart(text: str, at: usize, flags: u32 = 0) -> usize {
+    if (flags & TEXT_WRAP_KEEP_BLANKS) == 0 {
+        while at < text.len && charIsBlankA(text[at]) { at += 1 }
+    }
+    if at < text.len && text[at] == b'\n' { at += 1 }
+    return at
+}
+
+fn textClassifierClear(bits: *u32, codepointMin: u32, codepointEnd: u32, charClass: u32) {
+    for c in codepointMin..codepointEnd { textClassifierSetCharClass(bits, codepointMin, codepointEnd, charClass, c) }
+}
+
+fn textClassifierSetCharClass(bits: *u32, codepointMin: u32, codepointEnd: u32, charClass: u32, c: u32) {
+    assert!(c >= codepointMin && c < codepointEnd)
+    c -= codepointMin
+    local shift: u32 = (c & 15) << 1
+    local word = (c >> 4) as usize
+    bits[word] = (bits[word] & ~(0x03 << shift)) | (charClass << shift)
+}
+
+fn textClassifierSetCharClassFromStr(bits: *u32, codepointMin: u32, codepointEnd: u32, charClass: u32, s: str) {
+    local at: usize = 0
+    while at < s.len {
+        local (c, len) = textCharFromUtf8(s, at)
+        at += len
+        textClassifierSetCharClass(bits, codepointMin, codepointEnd, charClass, c)
+    }
+}
+
+fn textClassifierGet(bits: *u32, charOffset: u32) -> u32 {
+    return (bits[(charOffset >> 4) as usize] >> ((charOffset & 15) << 1)) & 0x03
+}
+
+/// ImTextInitClassifiers. The atlas builder calls it.
+export fn textInitClassifiers() {
+    local bits0000 = &charClassifierIsSeparator0000[0]
+    local bits3000 = &charClassifierIsSeparator3000[0]
+    if textClassifierGet(bits0000, b',' as u32) != 0 { return }
+
+    // The separators: .,;!?"
+    textClassifierClear(bits0000, 0, 128, CLASS_OTHER)
+    textClassifierSetCharClassFromStr(bits0000, 0, 128, CLASS_BLANK, " \t")
+    textClassifierSetCharClassFromStr(bits0000, 0, 128, CLASS_PUNCT, ".,;!?\"")
+
+    textClassifierClear(bits3000, 0x3000, 0x300F, CLASS_OTHER)
+    textClassifierSetCharClass(bits3000, 0x3000, 0x300F, CLASS_BLANK, 0x3000)
+    textClassifierSetCharClass(bits3000, 0x3000, 0x300F, CLASS_PUNCT, 0x3001)
+    textClassifierSetCharClass(bits3000, 0x3000, 0x300F, CLASS_PUNCT, 0x3002)
+}
+
+/// ImFontCalcWordWrapPositionEx: the number of bytes of `text` that fit on the first line of `wrapWidth`. Simple word
+/// wrapping, for English.
+export fn fontCalcWordWrapPositionEx(font: *Font, size: f32, text: str, wrapWidth: f32, flags: u32 = 0) -> usize {
+    // Possible wrap points are marked with ^:
+    //  "aaa bbb, ccc,ddd. eee   fff. ggg!"
+    //      ^    ^    ^   ^   ^__    ^    ^
+    // Extra blanks after a line break are skipped, and words that cannot fit in one line are cut.
+    local baked = font.getFontBaked(size)
+    local scale = size / baked.size
+
+    local lineWidth: f32 = 0.0
+    local blankWidth: f32 = 0.0
+    wrapWidth /= scale          // unscaled widths, so that no character has to be scaled
+
+    local s: usize = 0
+
+    local prevType = CLASS_OTHER
+    local keepBlanks = (flags & TEXT_WRAP_KEEP_BLANKS) != 0
+
+    local spanEnd = s
+    local spanWidth: f32 = 0.0
+
+    while s < text.len {
+        local c = text[s] as u32
+        local nextS: usize = 0
+        if c < 0x80 {
+            nextS = s + 1
+        } else {
+            local (decoded, len) = textCharFromUtf8(text, s)
+            c = decoded
+            nextS = s + len
+        }
+
+        if c < 32 {
+            if c == b'\n' as u32 { return s }       // not the "too small to fit anything" path
+            if c == b'\r' as u32 {
+                s = nextS
+                continue
+            }
+        }
+
+        local charWidth: f32 = c as usize < baked.indexAdvanceX.length() ? *baked.indexAdvanceX.get(c as usize) : -1.0
+        if charWidth < 0.0 { charWidth = fontBakedBuildLoadGlyphAdvanceX(baked, c as Wchar) }
+
+        local currType = CLASS_OTHER
+        if c < 128 {
+            currType = textClassifierGet(&charClassifierIsSeparator0000[0], c)
+        } else if c >= 0x3000 && c < 0x3010 {
+            currType = textClassifierGet(&charClassifierIsSeparator3000[0], c & 15)
+        }
+
+        if currType == CLASS_BLANK {
+            // End of a span: 'A ' or '. '
+            if prevType != CLASS_BLANK && !keepBlanks {
+                spanEnd = s
+                lineWidth += spanWidth
+                spanWidth = 0.0
+            }
+            blankWidth += charWidth
+        } else {
+            // End of a span: '.X' unless X is a digit
+            if prevType == CLASS_PUNCT && currType != CLASS_PUNCT && !(c >= b'0' as u32 && c <= b'9' as u32) {
+                spanEnd = s
+                lineWidth += spanWidth + blankWidth
+                blankWidth = 0.0
+                spanWidth = 0.0
+            } else if prevType == CLASS_BLANK && keepBlanks {
+                spanEnd = s
+                lineWidth += spanWidth + blankWidth
+                blankWidth = 0.0
+                spanWidth = 0.0
+            }
+            spanWidth += charWidth
+        }
+
+        if spanWidth + blankWidth + lineWidth > wrapWidth {
+            if spanWidth + blankWidth > wrapWidth { break }
+            return spanEnd
+        }
+
+        prevType = currType
+        s = nextS
+    }
+
+    // Too narrow for anything: one character, to keep the height. It may not be the start of one, which the callers
+    // allow.
+    if s == 0 && text.len > 0 { return s + textCountUtf8BytesFromChar(text, s) }
+    return s
+}
+
+/// ImFontCalcTextSizeEx. `text` up to `textEndDisplay` is measured; wrapping looks at all of it. `outRemaining` takes
+/// where it stopped, `outOffset` the position after the last character.
+export fn fontCalcTextSizeEx(font: *Font, size: f32, maxWidth: f32, wrapWidth: f32, text: str, textEndDisplay: usize,
+    flags: u32, outRemaining: *usize = nil, outOffset: *Vec2 = nil) -> Vec2 {
+    local baked = font.getFontBaked(size)
+    local lineHeight = size
+    local scale = lineHeight / baked.size
+
+    local textSize = Vec2 { x: 0.0, y: 0.0 }
+    local lineWidth: f32 = 0.0
+
+    local wordWrapEnabled = wrapWidth > 0.0
+    local wordWrapEol: usize = 0
+    local haveEol = false
+
+    local s: usize = 0
+    while s < textEndDisplay {
+        if wordWrapEnabled {
+            // Two passes over the string, but simple, for a rare feature.
+            if !haveEol {
+                wordWrapEol = s + fontCalcWordWrapPositionEx(font, size, text[s..], wrapWidth - lineWidth, flags)
+                haveEol = true
+            }
+
+            if s >= wordWrapEol {
+                if textSize.x < lineWidth { textSize.x = lineWidth }
+                textSize.y += lineHeight
+                lineWidth = 0.0
+                s = textCalcWordWrapNextLineStart(text, s, flags)    // wrapping skips upcoming blanks
+                if (flags & TEXT_STOP_ON_NEW_LINE) != 0 { break }
+                haveEol = false
+                continue
+            }
+        }
+
+        local prevS = s
+        local c = text[s] as u32
+        if c < 0x80 {
+            s += 1
+        } else {
+            local (decoded, len) = textCharFromUtf8(text, s)
+            c = decoded
+            s += len
+        }
+
+        if c == b'\n' as u32 {
+            textSize.x = maxF(textSize.x, lineWidth)
+            textSize.y += lineHeight
+            lineWidth = 0.0
+            if (flags & TEXT_STOP_ON_NEW_LINE) != 0 { break }
+            continue
+        }
+        if c == b'\r' as u32 { continue }
+
+        local charWidth: f32 = c as usize < baked.indexAdvanceX.length() ? *baked.indexAdvanceX.get(c as usize) : -1.0
+        if charWidth < 0.0 { charWidth = fontBakedBuildLoadGlyphAdvanceX(baked, c as Wchar) }
+        charWidth *= scale
+
+        if lineWidth + charWidth >= maxWidth {
+            s = prevS
+            break
+        }
+
+        lineWidth += charWidth
+    }
+
+    if textSize.x < lineWidth { textSize.x = lineWidth }
+
+    // The offset allows for sitting after a trailing newline, which the size ignores.
+    if outOffset != nil { *outOffset = Vec2 { x: lineWidth, y: textSize.y + lineHeight } }
+
+    if lineWidth > 0.0 || textSize.y == 0.0 { textSize.y += lineHeight }
+
+    if outRemaining != nil { *outRemaining = s }
+
+    return textSize
+}
+
+/// ImFont::RenderChar.
+export fn fontRenderChar(font: *Font, drawList: *DrawList, size: f32, pos: Vec2, col: u32, c: Wchar,
+    cpuFineClip: *Vec4) {
+    local baked = font.getFontBaked(size)
+    local glyph = baked.findGlyph(c)
+    if glyph == nil || !glyph.visible { return }
+    if glyph.colored { col |= ~COL32_A_MASK }
+    local scale: f32 = size >= 0.0 ? size / baked.size : 1.0
+    local x = pos.x
+    local y = pos.y
+    if (drawList.flags & DRAW_TEXT_NO_PIXEL_SNAP) == 0 {
+        x = truncF(x)
+        y = truncF(y)
+    }
+
+    local x1 = x + glyph.x0 * scale
+    local x2 = x + glyph.x1 * scale
+    if cpuFineClip != nil && (x1 > cpuFineClip.z || x2 < cpuFineClip.x) { return }
+    local y1 = y + glyph.y0 * scale
+    local y2 = y + glyph.y1 * scale
+    local u1 = glyph.u0
+    local v1 = glyph.v0
+    local u2 = glyph.u1
+    local v2 = glyph.v1
+
+    // Clipping on the CPU, for axis aligned quads, as in RenderText.
+    if cpuFineClip != nil {
+        if x1 < cpuFineClip.x {
+            u1 = u1 + (1.0 - (x2 - cpuFineClip.x) / (x2 - x1)) * (u2 - u1)
+            x1 = cpuFineClip.x
+        }
+        if y1 < cpuFineClip.y {
+            v1 = v1 + (1.0 - (y2 - cpuFineClip.y) / (y2 - y1)) * (v2 - v1)
+            y1 = cpuFineClip.y
+        }
+        if x2 > cpuFineClip.z {
+            u2 = u1 + ((cpuFineClip.z - x1) / (x2 - x1)) * (u2 - u1)
+            x2 = cpuFineClip.z
+        }
+        if y2 > cpuFineClip.w {
+            v2 = v1 + ((cpuFineClip.w - y1) / (y2 - y1)) * (v2 - v1)
+            y2 = cpuFineClip.w
+        }
+        if y1 >= y2 { return }
+    }
+    drawList.primReserve(6, 4)
+    drawList.primRectUv(Vec2 { x: x1, y: y1 }, Vec2 { x: x2, y: y2 }, Vec2 { x: u1, y: v1 }, Vec2 { x: u2, y: v2 },
+        col)
+}
+
+/// The offset of the next '\n' from `at`, or the length.
+fn findNewline(text: str, at: usize) -> usize {
+    while at < text.len && text[at] != b'\n' { at += 1 }
+    return at
+}
+
+/// ImFont::RenderText. A `wrapWidth` above 0 wraps words; `flags` are ImDrawTextFlags.
+export fn fontRenderText(font: *Font, drawList: *DrawList, size: f32, pos: Vec2, col: u32, clipRect: Vec4, text: str,
+    wrapWidth: f32, flags: u32) {
+    // The original jumps back to its start when the texture changed while it drew.
+    while true {
+        // Align to whole pixels.
+        local x = pos.x
+        local y = pos.y
+        if y > clipRect.w { return }
+        flags |= drawList.flags
+        if (flags & DRAW_TEXT_NO_PIXEL_SNAP) == 0 {
+            x = truncF(x)
+            y = truncF(y)
+        }
+
+        local lineHeight = size
+        local baked = font.getFontBaked(size)
+
+        local scale = size / baked.size
+        local originX = x
+        local wordWrapEnabled = wrapWidth > 0.0
+
+        // Skip to the first visible line.
+        local s: usize = 0
+        if y + lineHeight < clipRect.y {
+            while y + lineHeight < clipRect.y && s < text.len {
+                local lineEnd = findNewline(text, s)
+                if wordWrapEnabled {
+                    s += fontCalcWordWrapPositionEx(font, size, text[s..lineEnd], wrapWidth, flags)
+                    s = textCalcWordWrapNextLineStart(text, s, flags)
+                } else {
+                    s = lineEnd < text.len ? lineEnd + 1 : text.len
+                }
+                y += lineHeight
+            }
+        }
+
+        // In a long text, find the last visible line, to not reserve too much. A very long line is still reserved.
+        if text.len - s > 10000 && !wordWrapEnabled {
+            local sEnd = s
+            local yEnd = y
+            while yEnd < clipRect.w && sEnd < text.len {
+                sEnd = findNewline(text, sEnd)
+                sEnd = sEnd < text.len ? sEnd + 1 : text.len
+                yEnd += lineHeight
+            }
+            text = text[0..sEnd]
+        }
+        if s == text.len { return }
+
+        // Reserve for the worst case.
+        local vtxCountMax = (text.len - s) * 4
+        local idxCountMax = (text.len - s) * 6
+        local idxExpectedSize = drawList.idxBuffer.length() + idxCountMax
+        drawList.primReserve(idxCountMax, vtxCountMax)
+        local vtxWrite = drawList.vtxWrite
+        local idxWrite = drawList.idxWrite
+        local vtxIndex = drawList.vtxCurrentIdx
+        local cmdCount = drawList.cmdBuffer.length()
+        local cpuFineClip = (flags & TEXT_CPU_FINE_CLIP) != 0
+
+        local colUntinted = col | ~COL32_A_MASK
+        local wordWrapEol: usize = 0
+        local haveEol = false
+
+        while s < text.len {
+            if wordWrapEnabled {
+                if !haveEol {
+                    wordWrapEol = s + fontCalcWordWrapPositionEx(font, size, text[s..], wrapWidth - (x - originX),
+                        flags)
+                    haveEol = true
+                }
+
+                if s >= wordWrapEol {
+                    x = originX
+                    y += lineHeight
+                    if y > clipRect.w { break }
+                    haveEol = false
+                    s = textCalcWordWrapNextLineStart(text, s, flags)    // wrapping skips upcoming blanks
+                    continue
+                }
+            }
+
+            local c = text[s] as u32
+            if c < 0x80 {
+                s += 1
+            } else {
+                local (decoded, len) = textCharFromUtf8(text, s)
+                c = decoded
+                s += len
+            }
+
+            if c < 32 {
+                if c == b'\n' as u32 {
+                    x = originX
+                    y += lineHeight
+                    if y > clipRect.w { break }
+                    continue
+                }
+                if c == b'\r' as u32 { continue }
+            }
+
+            local glyph = baked.findGlyph(c as Wchar)
+
+            local charWidth = glyph.advanceX * scale
+            if glyph.visible {
+                // No finer test on Y: lines above the clip rectangle are skipped, and the loop ends below it.
+                local x1 = x + glyph.x0 * scale
+                local x2 = x + glyph.x1 * scale
+                local y1 = y + glyph.y0 * scale
+                local y2 = y + glyph.y1 * scale
+                if x1 <= clipRect.z && x2 >= clipRect.x {
+                    local u1 = glyph.u0
+                    local v1 = glyph.v0
+                    local u2 = glyph.u1
+                    local v2 = glyph.v1
+
+                    // Clipping on the CPU, to fit text in a frame that is too small.
+                    if cpuFineClip {
+                        if x1 < clipRect.x {
+                            u1 = u1 + (1.0 - (x2 - clipRect.x) / (x2 - x1)) * (u2 - u1)
+                            x1 = clipRect.x
+                        }
+                        if y1 < clipRect.y {
+                            v1 = v1 + (1.0 - (y2 - clipRect.y) / (y2 - y1)) * (v2 - v1)
+                            y1 = clipRect.y
+                        }
+                        if x2 > clipRect.z {
+                            u2 = u1 + ((clipRect.z - x1) / (x2 - x1)) * (u2 - u1)
+                            x2 = clipRect.z
+                        }
+                        if y2 > clipRect.w {
+                            v2 = v1 + ((clipRect.w - y1) / (y2 - y1)) * (v2 - v1)
+                            y2 = clipRect.w
+                        }
+                        if y1 >= y2 {
+                            x += charWidth
+                            continue
+                        }
+                    }
+
+                    local glyphCol = glyph.colored ? colUntinted : col
+
+                    *drawList.vtxBuffer.get(vtxWrite) = DrawVert {
+                        pos: Vec2 { x: x1, y: y1 }, uv: Vec2 { x: u1, y: v1 }, col: glyphCol }
+                    *drawList.vtxBuffer.get(vtxWrite + 1) = DrawVert {
+                        pos: Vec2 { x: x2, y: y1 }, uv: Vec2 { x: u2, y: v1 }, col: glyphCol }
+                    *drawList.vtxBuffer.get(vtxWrite + 2) = DrawVert {
+                        pos: Vec2 { x: x2, y: y2 }, uv: Vec2 { x: u2, y: v2 }, col: glyphCol }
+                    *drawList.vtxBuffer.get(vtxWrite + 3) = DrawVert {
+                        pos: Vec2 { x: x1, y: y2 }, uv: Vec2 { x: u1, y: v2 }, col: glyphCol }
+                    *drawList.idxBuffer.get(idxWrite) = vtxIndex as u16
+                    *drawList.idxBuffer.get(idxWrite + 1) = (vtxIndex + 1) as u16
+                    *drawList.idxBuffer.get(idxWrite + 2) = (vtxIndex + 2) as u16
+                    *drawList.idxBuffer.get(idxWrite + 3) = vtxIndex as u16
+                    *drawList.idxBuffer.get(idxWrite + 4) = (vtxIndex + 2) as u16
+                    *drawList.idxBuffer.get(idxWrite + 5) = (vtxIndex + 3) as u16
+                    vtxWrite += 4
+                    vtxIndex += 4
+                    idxWrite += 6
+                }
+            }
+            x += charWidth
+        }
+
+        // A glyph that was loaded here changed the texture: drop what was written and draw again. It does not happen
+        // when the text was measured first.
+        if cmdCount != drawList.cmdBuffer.length() {
+            assert!(drawList.cmdBuffer.last().elemCount == 0)
+            drawList.cmdBuffer.pop()
+            drawList.primUnreserve(idxCountMax, vtxCountMax)
+            drawList.addDrawCmd()
+            continue
+        }
+
+        // Give back what was not used.
+        drawList.vtxBuffer.truncate(vtxWrite)
+        drawList.idxBuffer.truncate(idxWrite)
+        drawList.cmdBuffer.last().elemCount -= (idxExpectedSize - drawList.idxBuffer.length()) as u32
+        drawList.vtxWrite = vtxWrite
+        drawList.idxWrite = idxWrite
+        drawList.vtxCurrentIdx = vtxIndex
+        return
+    }
+}

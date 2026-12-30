@@ -1,0 +1,206 @@
+// The font part of imgui.cpp: the textures and fonts of each frame, and the font stack.
+//
+// Temporary: it stands in for ImGuiContext, which does not exist yet. It has one atlas and one set of draw list data, no
+// style scales and no windows. The context replaces it.
+
+from "std" import assert, Vec
+from "platform_io" import PlatformIO
+from "../draw/list" import DrawList, DrawListSharedData
+from "../draw/texture" import TextureData
+from "../draw/font" import Font, roundedFontSize
+from "../draw/font_atlas" import FontAtlas
+from "../draw/font_internal" import FONT_SIZE_MAX
+from "../draw/font_atlas_build" import fontAtlasBuildMain, fontAtlasAddDrawListSharedData,
+    fontAtlasRemoveDrawListSharedData, fontAtlasUpdateDrawListsSharedData
+from "../draw/font_atlas_pack" import fontAtlasUpdateNewFrame
+
+/// The size of a font for which no size was given anywhere.
+const FONT_DEFAULT_SIZE_BASE: f32 = 20.0
+
+/// ImFontStackData.
+export struct FontStackData {
+    font: *Font
+    fontSizeBeforeScaling: f32
+    fontSizeAfterScaling: f32
+}
+
+/// Each frame: `newFrame`, drawing with `pushFont` and `popFont`, `endFrame`. The atlas and the draw list data must
+/// outlive it.
+export class FontContext {
+    atlas: *FontAtlas
+    sharedData: *DrawListSharedData
+    /// The list of the current window, which follows the font; may be nil.
+    drawList: *DrawList
+    /// The font of each new frame; nil is the first one of the atlas.
+    fontDefault: *Font
+    /// The size of each new frame; 0 takes the size of the default font.
+    styleFontSizeBase: f32
+    /// The current font and its size before and after rounding.
+    font: *Font
+    fontSizeBase: f32
+    fontSize: f32
+    fontStack: Vec<FontStackData>
+    /// Pixels per unit of the display: the density the glyphs are baked at.
+    currentPixelDensity: f32
+    rendererHasTextures: bool
+    frameCount: i32
+
+    /// ImGui::RegisterFontAtlas.
+    fn init(self, atlas: *FontAtlas, sharedData: *DrawListSharedData) {
+        self.atlas = atlas
+        self.sharedData = sharedData
+        self.currentPixelDensity = 1.0
+        atlas.refCount += 1
+        fontAtlasAddDrawListSharedData(atlas, sharedData)
+        self.updateTextureRefCounts()
+    }
+
+    /// ImGui::UnregisterFontAtlas. The atlas is not deleted.
+    fn drop(self) {
+        if self.atlas == nil { return }
+        assert!(self.atlas.refCount > 0)
+        fontAtlasRemoveDrawListSharedData(self.atlas, self.sharedData)
+        self.atlas.refCount -= 1
+        self.updateTextureRefCounts()
+    }
+
+    fn updateTextureRefCounts(self) {
+        for i in 0..self.atlas.texList.length() {
+            local tex: *TextureData = *self.atlas.texList.get(i)
+            tex.refCount = self.atlas.refCount as u16
+        }
+    }
+
+    /// UpdateTexturesNewFrame and UpdateFontsNewFrame: makes the default font current.
+    fn newFrame(self, rendererHasTextures: bool) {
+        self.frameCount += 1
+        self.rendererHasTextures = rendererHasTextures
+        fontAtlasUpdateNewFrame(self.atlas, self.frameCount, rendererHasTextures)
+
+        // Nothing may change during a frame of a renderer without texture support.
+        if !rendererHasTextures { self.atlas.locked = true }
+
+        if self.atlas.builder == nil || self.atlas.fonts.length() == 0 { fontAtlasBuildMain(self.atlas) }
+        local font: *Font = self.fontDefault != nil ? self.fontDefault : *self.atlas.fonts.get(0)
+
+        // The size, the first time.
+        if self.styleFontSizeBase <= 0.0 {
+            self.styleFontSizeBase = font.legacySize > 0.0 ? font.legacySize : FONT_DEFAULT_SIZE_BASE
+        }
+
+        self.font = font
+        self.fontSizeBase = self.styleFontSizeBase
+        self.fontSize = 0.0
+        self.fontStack.clear()
+        local data = FontStackData {
+            font: font,
+            fontSizeBeforeScaling: self.styleFontSizeBase,
+            fontSizeAfterScaling: self.styleFontSizeBase,
+        }
+        self.setCurrentFont(data.font, data.fontSizeBeforeScaling, 0.0)   // 0: scale it
+        self.fontStack.push(data)
+        assert!(self.font.isLoaded())
+    }
+
+    /// UpdateFontsEndFrame and UpdateTexturesEndFrame: hands every texture of the atlas to the renderer in
+    /// `platformIo.textures`, and unlocks the atlas.
+    fn endFrame(self, platformIo: *PlatformIO) {
+        self.popFont()
+
+        platformIo.textures.clear()
+        self.updateTextureRefCounts()
+        for i in 0..self.atlas.texList.length() { platformIo.textures.push(*self.atlas.texList.get(i)) }
+
+        self.atlas.locked = false
+    }
+
+    /// ImGui::SetCurrentFont.
+    fn setCurrentFont(self, font: *Font, fontSizeBeforeScaling: f32, fontSizeAfterScaling: f32) {
+        self.font = font
+        self.fontSizeBase = fontSizeBeforeScaling
+        self.updateCurrentFontSize(fontSizeAfterScaling)
+
+        if font != nil {
+            assert!(font.isLoaded())
+            local atlas = font.ownerAtlas
+            self.sharedData.fontAtlas = atlas
+            self.sharedData.font = font
+            fontAtlasUpdateDrawListsSharedData(atlas)
+            if self.drawList != nil { self.drawList.setTexture(atlas.texRef) }
+        }
+    }
+
+    /// ImGui::UpdateCurrentFontSize. A size above 0 to restore is taken as it is.
+    fn updateCurrentFontSize(self, restoreFontSizeAfterScaling: f32) {
+        local finalSize: f32 = restoreFontSizeAfterScaling > 0.0 ? restoreFontSizeAfterScaling : self.fontSizeBase
+
+        finalSize = roundedFontSize(finalSize)
+        finalSize = finalSize < 1.0 ? 1.0 : (finalSize > FONT_SIZE_MAX ? FONT_SIZE_MAX : finalSize)
+        if self.font != nil && self.rendererHasTextures {
+            self.font.currentRasterizerDensity = self.currentPixelDensity
+        }
+
+        self.fontSize = finalSize
+        self.sharedData.fontSize = finalSize
+
+        if self.font != nil {
+            local baked = self.font.getFontBaked(finalSize)
+            self.sharedData.fontScale = baked != nil ? finalSize / baked.size : 0.0
+        }
+    }
+
+    /// ImGui::SetPixelDensity.
+    fn setPixelDensity(self, pixelDensity: f32) {
+        if self.currentPixelDensity == pixelDensity { return }
+        self.currentPixelDensity = pixelDensity
+        if self.font != nil { self.updateCurrentFontSize(0.0) }
+    }
+
+    /// ImGui::PushFont. A nil `font` keeps the font, a size of 0 keeps the size.
+    fn pushFont(self, font: *Font, fontSizeBase: f32 = 0.0) {
+        if font == nil { font = self.font }
+        assert!(font != nil)
+        assert!(fontSizeBase >= 0.0)
+
+        self.fontStack.push(FontStackData {
+            font: self.font,
+            fontSizeBeforeScaling: self.fontSizeBase,
+            fontSizeAfterScaling: self.fontSize,
+        })
+        if fontSizeBase == 0.0 { fontSizeBase = self.fontSizeBase }
+        self.setCurrentFont(font, fontSizeBase, 0.0)
+    }
+
+    /// ImGui::PopFont.
+    fn popFont(self) {
+        assert!(self.fontStack.length() > 0, "PopFont() too many times!")
+        local data = self.fontStack.pop()
+        self.setCurrentFont(data.font, data.fontSizeBeforeScaling, data.fontSizeAfterScaling)
+    }
+}
+
+#if test
+from "std" import assert
+
+@test fn theFontStackRestoresTheSizeAndTheTexturesReachTheRenderer() {
+    local atlas = new FontAtlas()
+    defer delete atlas
+    local shared = new DrawListSharedData()
+    defer delete shared
+    local platformIo = new PlatformIO()
+    defer delete platformIo
+    local fonts = new FontContext(atlas, shared)
+    defer delete fonts
+
+    fonts.newFrame(true)
+    assert!(shared.font == *atlas.fonts.get(0) && shared.fontSize == 13.0)
+    fonts.pushFont(nil, 20.4)
+    assert!(shared.fontSize == 20.0 && shared.fontScale == 1.0)
+    fonts.popFont()
+    assert!(shared.fontSize == 13.0 && fonts.fontStack.length() == 1)
+    fonts.endFrame(platformIo)
+    assert!(platformIo.textures.length() == 1)
+    local tex: *TextureData = *platformIo.textures.get(0)
+    assert!(tex == atlas.texData && tex.refCount == 1)
+}
+#endif

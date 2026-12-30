@@ -1,17 +1,22 @@
 // ImDrawList of imgui_draw.cpp: vertices, indices and draw commands. The functions keep the order and the arithmetic of
-// the original, because the parity test compares their output bit by bit.
+// the original, because the parity test compares their output bit by bit. Text is laid out in font_text.xl.
 //
-// Not ported yet: the channel splitter, paths, rounding, lines and text.
+// Not ported yet: the channel splitter, paths, rounding and lines.
 
 from "std" import assert, Vec
 from "../core/types" import Vec2, Vec4, COL32_A_MASK, minF, maxF, isTruncated, sqrtF, rsqrtPrecise
-from "texture" import TextureRef, sameTexture
+from "texture" import TextureRef, TextureStatus, sameTexture
+from "font" import Font
+from "font_atlas" import FontAtlas
+from "font_text" import TEXT_CPU_FINE_CLIP
 
 /// ImDrawFlags, the ones used so far.
 export const DRAW_JOIN_MITER: u32 = 1 << 10
 export const DRAW_AA_FILL: u32 = 1 << 12
 export const DRAW_AA_LINES: u32 = 1 << 13
 export const DRAW_STROKE_LEGACY: u32 = 7 << 17
+/// `addText` does not snap to whole pixels.
+export const DRAW_TEXT_NO_PIXEL_SNAP: u32 = 1 << 20
 export const DRAW_USE_VTX_OFFSET: u32 = 1 << 22
 const DRAW_STROKE_MASK: u32 = 7 << 17
 
@@ -40,17 +45,34 @@ export struct DrawCmd {
     userCallbackDataOffset: i32
 }
 
-/// ImDrawListSharedData, the fields used so far.
+/// ImDrawListSharedData, the fields used so far. It must outlive its draw lists.
 export class DrawListSharedData {
+    /// UV of the white pixel in the atlas.
     texUvWhitePixel: Vec2
+    /// UV of the baked anti-aliased lines and round corners, in the atlas builder.
+    texUvLines: *Vec4
+    texUvCorners: *Vec4
+    /// The current font atlas.
+    fontAtlas: *FontAtlas
+    /// The font and size of the `addText` without them.
+    font: *Font
+    fontSize: f32
+    /// `fontSize` / the size of the current baked.
+    fontScale: f32
     clipRectFullscreen: Vec4
     initialDrawFlags: u32
     tempBuffer: Vec<Vec2>
+    /// The draw lists that use it.
+    drawLists: Vec<*DrawList>
 
     fn init(self) {
         self.texUvWhitePixel = Vec2 { x: 0.0, y: 0.0 }
         self.clipRectFullscreen = Vec4 { x: -8192.0, y: -8192.0, z: 8192.0, w: 8192.0 }
         self.initialDrawFlags = DRAW_AA_FILL | DRAW_AA_LINES
+    }
+
+    fn drop(self) {
+        assert!(self.drawLists.length() == 0, "DrawListSharedData is deleted before its draw lists")
     }
 }
 
@@ -75,8 +97,26 @@ export class DrawList {
     fringeScaleIsInteger: bool
 
     fn init(self, data: *DrawListSharedData) {
-        self.data = data
+        self.setDrawListSharedData(data)
         self.setPixelDensity(1.0)
+    }
+
+    fn drop(self) {
+        self.setDrawListSharedData(nil)
+    }
+
+    /// _SetDrawListSharedData: moves the list to the lists of `data`, which may be nil when it is not used again.
+    fn setDrawListSharedData(self, data: *DrawListSharedData) {
+        if self.data != nil {
+            for i in 0..self.data.drawLists.length() {
+                if *self.data.drawLists.get(i) == self as *DrawList {
+                    self.data.drawLists.swapRemove(i)
+                    break
+                }
+            }
+        }
+        self.data = data
+        if self.data != nil { self.data.drawLists.push(self as *DrawList) }
     }
 
     /// _ResetForNewFrame. Call it before the first primitive of every frame.
@@ -192,6 +232,10 @@ export class DrawList {
     fn pushTexture(self, texRef: TextureRef) {
         self.textureStack.push(texRef)
         self.headerTexRef = texRef
+        if texRef.texData != nil {
+            assert!(texRef.texData.status != TextureStatus.WantDestroy
+                && texRef.texData.status != TextureStatus.Destroyed)
+        }
         self.onChangedTexture()
     }
 
@@ -199,6 +243,14 @@ export class DrawList {
         self.textureStack.pop()
         local n = self.textureStack.length()
         self.headerTexRef = n == 0 ? TextureRef { texData: nil, texId: 0 } : *self.textureStack.get(n - 1)
+        self.onChangedTexture()
+    }
+
+    /// _SetTexture: replaces the top of the texture stack, for a change of the font atlas or of the font.
+    fn setTexture(self, texRef: TextureRef) {
+        if sameTexture(self.headerTexRef, texRef) { return }
+        self.headerTexRef = texRef
+        *self.textureStack.last() = texRef
         self.onChangedTexture()
     }
 
@@ -272,6 +324,32 @@ export class DrawList {
         *self.idxBuffer.get(self.idxWrite + 1) = b as u16
         *self.idxBuffer.get(self.idxWrite + 2) = c as u16
         self.idxWrite += 3
+    }
+
+    /// AddText with the font and size of the shared data. The texture of its atlas must be bound.
+    fn addText(self, pos: Vec2, col: u32, text: str) {
+        self.addText(self.data.font, self.data.fontSize, pos, col, text)
+    }
+
+    /// AddText. A nil `font` or a `fontSize` of 0 is the current one. A `wrapWidth` above 0 wraps words;
+    /// `cpuFineClipRect` clips the glyphs on the CPU. The texture of the atlas must be bound.
+    fn addText(self, font: *Font, fontSize: f32, pos: Vec2, col: u32, text: str, wrapWidth: f32 = 0.0,
+        cpuFineClipRect: *Vec4 = nil) {
+        if (col & COL32_A_MASK) == 0 { return }
+        if text.len == 0 || text[0] == 0 { return }
+
+        if font == nil { font = self.data.font }
+        if fontSize == 0.0 { fontSize = self.data.fontSize }
+
+        local clipRect = self.headerClipRect
+        if cpuFineClipRect != nil {
+            clipRect.x = maxF(clipRect.x, cpuFineClipRect.x)
+            clipRect.y = maxF(clipRect.y, cpuFineClipRect.y)
+            clipRect.z = minF(clipRect.z, cpuFineClipRect.z)
+            clipRect.w = minF(clipRect.w, cpuFineClipRect.w)
+        }
+        font.renderText(self as *DrawList, fontSize, pos, col, clipRect, text, wrapWidth,
+            cpuFineClipRect != nil ? TEXT_CPU_FINE_CLIP : 0)
     }
 
     /// PrimRect, after `primReserve(6, 4)`.

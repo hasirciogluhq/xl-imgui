@@ -1,0 +1,86 @@
+// The UTF-8 and character helpers of imgui.cpp and imgui_internal.h that text drawing needs. Text is a `str`: a view, as
+// the begin and end pointers of the original. Positions are byte offsets in it.
+
+from "std" import assert
+
+/// ImWchar, 16 bits as in the default build: a codepoint above `CODEPOINT_MAX` decodes to `CODEPOINT_INVALID`.
+export type Wchar = u16
+
+/// IM_UNICODE_CODEPOINT_INVALID.
+export const CODEPOINT_INVALID: u32 = 0xFFFD
+/// IM_UNICODE_CODEPOINT_MAX.
+export const CODEPOINT_MAX: u32 = 0xFFFF
+
+/// The sequence length for the top five bits of the first byte; 0 is not a first byte.
+const LENGTHS: [u8; 32] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 3, 3,
+    4, 0]
+const MASKS: [u32; 5] = [0x00, 0x7f, 0x1f, 0x0f, 0x07]
+const MINS: [u32; 5] = [0x400000, 0, 0x80, 0x800, 0x10000]
+const SHIFTC: [u32; 5] = [0, 18, 12, 6, 0]
+const SHIFTE: [u32; 5] = [0, 6, 4, 2, 0]
+
+/// ImTextCharFromUtf8: the character at `at`, and the bytes it takes. An invalid sequence gives `CODEPOINT_INVALID`.
+/// At the end of `text` it reads as a NUL, which takes one byte: the caller stops before.
+export fn textCharFromUtf8(text: str, at: usize) -> (u32, usize) {
+    local s0: u32 = at < text.len ? text[at] as u32 : 0
+    local len = LENGTHS[(s0 >> 3) as usize] as usize
+    local wanted: u32 = len != 0 ? len as u32 : 1
+
+    local s1: u32 = at + 1 < text.len ? text[at + 1] as u32 : 0
+    local s2: u32 = at + 2 < text.len ? text[at + 2] as u32 : 0
+    local s3: u32 = at + 3 < text.len ? text[at + 3] as u32 : 0
+
+    // Assume a four-byte character and load four bytes. Unused bits are shifted out.
+    local c: u32 = (s0 & MASKS[len]) << 18
+    c |= (s1 & 0x3f) << 12
+    c |= (s2 & 0x3f) << 6
+    c |= s3 & 0x3f
+    c >>= SHIFTC[len]
+
+    // Accumulate the error conditions.
+    local e: u32 = c < MINS[len] ? 1 << 6 : 0                  // non-canonical encoding
+    e |= (c >> 11) == 0x1b ? 1 << 7 : 0                        // surrogate half
+    e |= c > CODEPOINT_MAX ? 1 << 8 : 0                        // out of range for Wchar
+    e |= (s1 & 0xc0) >> 2
+    e |= (s2 & 0xc0) >> 4
+    e |= s3 >> 6
+    e ^= 0x2a                                                  // top two bits of each tail byte correct?
+    e >>= SHIFTE[len]
+
+    if e != 0 {
+        // All available bytes, at most `wanted`, are consumed on an incomplete or invalid sequence.
+        local available: u32 = (s0 != 0 ? 1 : 0) + (s1 != 0 ? 1 : 0) + (s2 != 0 ? 1 : 0) + (s3 != 0 ? 1 : 0)
+        if available < wanted { wanted = available }
+        c = CODEPOINT_INVALID
+    }
+
+    return (c, wanted as usize)
+}
+
+/// ImTextCountUtf8BytesFromChar: the bytes of the character at `at`.
+export fn textCountUtf8BytesFromChar(text: str, at: usize) -> usize {
+    local (c, len) = textCharFromUtf8(text, at)
+    return len
+}
+
+/// ImCharIsBlankA.
+export fn charIsBlankA(c: u8) -> bool { return c == b' ' || c == b'\t' }
+
+/// ImCharIsBlankW.
+export fn charIsBlankW(c: u32) -> bool { return c == 32 || c == 9 || c == 0x3000 }
+
+#if test
+@test fn utf8DecodesAndRefuses() {
+    local (a, al) = textCharFromUtf8("A", 0)
+    assert!(a == 65 && al == 1)
+    local (e, el) = textCharFromUtf8("é", 0)
+    assert!(e == 0xE9 && el == 2)
+    // Above ImWchar, and a truncated sequence.
+    local (big, bl) = textCharFromUtf8("😀", 0)
+    assert!(big == CODEPOINT_INVALID && bl == 4)
+    local (cut, cl) = textCharFromUtf8("é"[0..1], 0)
+    assert!(cut == CODEPOINT_INVALID && cl == 1)
+    local (end, nl) = textCharFromUtf8("A", 1)
+    assert!(end == 0 && nl == 1)
+}
+#endif

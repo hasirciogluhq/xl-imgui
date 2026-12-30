@@ -1,0 +1,160 @@
+// The stb_truetype backend of ImFontAtlas, from imgui_draw.cpp.
+
+from "std" import assert, println, Vec
+from "../core/types" import Vec2, floorF, ceilF, roundF
+from "../core/text" import Wchar
+from "../stb/truetype" import FontInfo, getFontOffsetForIndex, initFont, findGlyphIndex, getFontVMetrics,
+    getGlyphHMetrics, scaleForPixelHeight, getGlyphBitmapBox, getGlyphBitmapBoxSubpixel,
+    makeGlyphBitmapSubpixelPrefilter
+from "texture" import TextureFormat
+from "font_config" import FontConfig, FontGlyph, FONT_ATLAS_RECT_ID_INVALID
+from "font_internal" import FontLoader
+from "font_atlas" import FontAtlas
+from "font" import FontBaked, fontAtlasBakedSetFontGlyphBitmap
+from "font_atlas_pack" import fontAtlasPackAddRect, fontAtlasPackGetRect, fontAtlasBuildGetOversampleFactors
+
+/// ImGui_ImplStbTrueType_FontSrcData: one for each source.
+struct StbTrueTypeFontSrcData {
+    fontInfo: FontInfo
+    scaleFactor: f32
+}
+
+fn fontSrcInit(atlas: *FontAtlas, src: *FontConfig) -> bool {
+    local data = new StbTrueTypeFontSrcData {}
+    assert!(src.fontLoaderData == nil)
+
+    local fontOffset = getFontOffsetForIndex(src.fontData, src.fontNo as i32)
+    if fontOffset < 0 {
+        delete data
+        println("imgui: the font data is incorrect, or FontNo {} is not in it", src.fontNo)
+        return false
+    }
+    if !initFont(&data.fontInfo, src.fontData, fontOffset) {
+        delete data
+        println("imgui: could not parse the font data")
+        return false
+    }
+    src.fontLoaderData = data as *void
+
+    local first: *FontConfig = *src.dstFont.sources.get(0)
+    local refSize = first.sizePixels
+    if src.mergeMode && src.sizePixels == 0.0 { src.sizePixels = refSize }
+
+    data.scaleFactor = scaleForPixelHeight(&data.fontInfo, 1.0)
+    if src.mergeMode && src.sizePixels != 0.0 && refSize != 0.0 { data.scaleFactor *= src.sizePixels / refSize }
+    data.scaleFactor *= src.extraSizeScale
+
+    return true
+}
+
+fn fontSrcDestroy(atlas: *FontAtlas, src: *FontConfig) {
+    local data = src.fontLoaderData as *StbTrueTypeFontSrcData
+    if data != nil { delete data }
+    src.fontLoaderData = nil
+}
+
+fn fontSrcGetGlyphIndexFromCodepoint(atlas: *FontAtlas, src: *FontConfig, codepoint: Wchar) -> i32 {
+    local data = src.fontLoaderData as *StbTrueTypeFontSrcData
+    return findGlyphIndex(&data.fontInfo, codepoint as i32)
+}
+
+fn fontSrcContainsGlyph(atlas: *FontAtlas, src: *FontConfig, glyphIndex: i32) -> bool {
+    local data = src.fontLoaderData as *StbTrueTypeFontSrcData
+    return glyphIndex > 0 && glyphIndex < data.fontInfo.numGlyphs
+}
+
+fn fontBakedInit(atlas: *FontAtlas, src: *FontConfig, baked: *FontBaked, loaderData: *void) -> bool {
+    local data = src.fontLoaderData as *StbTrueTypeFontSrcData
+    if !src.mergeMode {
+        local scaleForLayout = data.scaleFactor * baked.size / src.extraSizeScale
+        local (ascent, descent, lineGap) = getFontVMetrics(&data.fontInfo)
+        baked.ascent = ceilF(ascent as f32 * scaleForLayout)
+        baked.descent = floorF(descent as f32 * scaleForLayout)
+    }
+    return true
+}
+
+fn fontBakedLoadGlyph(atlas: *FontAtlas, src: *FontConfig, baked: *FontBaked, loaderData: *void, glyphIndex: i32,
+    outGlyph: *FontGlyph, outAdvanceX: *f32) -> bool {
+    local data = src.fontLoaderData as *StbTrueTypeFontSrcData
+    assert!(data != nil)
+    assert!(glyphIndex != 0)
+
+    // Font units to pixels.
+    local (oversampleH, oversampleV) = fontAtlasBuildGetOversampleFactors(src, baked)
+    local scaleForLayout = data.scaleFactor * baked.size
+    local rasterizerDensity = src.rasterizerDensity * baked.rasterizerDensity
+    local scaleForRasterX = data.scaleFactor * baked.size * rasterizerDensity * oversampleH as f32
+    local scaleForRasterY = data.scaleFactor * baked.size * rasterizerDensity * oversampleV as f32
+
+    local box = getGlyphBitmapBoxSubpixel(&data.fontInfo, glyphIndex, scaleForRasterX, scaleForRasterY, 0.0, 0.0)
+    local (advance, lsb) = getGlyphHMetrics(&data.fontInfo, glyphIndex)
+
+    // Metrics only.
+    if outAdvanceX != nil {
+        assert!(outGlyph == nil)
+        *outAdvanceX = advance as f32 * scaleForLayout
+        return true
+    }
+
+    outGlyph.advanceX = advance as f32 * scaleForLayout
+
+    local isVisible = box.x0 != box.x1 && box.y0 != box.y1
+    if isVisible {
+        local w = box.x1 - box.x0 + oversampleH - 1
+        local h = box.y1 - box.y0 + oversampleV - 1
+        local packId = fontAtlasPackAddRect(atlas, w, h, nil)
+        if packId == FONT_ATLAS_RECT_ID_INVALID {
+            // texMaxWidth and texMaxHeight are too small.
+            assert!(packId != FONT_ATLAS_RECT_ID_INVALID, "Out of texture memory.")
+            return false
+        }
+        local r = fontAtlasPackGetRect(atlas, packId)
+
+        box = getGlyphBitmapBox(&data.fontInfo, glyphIndex, scaleForRasterX, scaleForRasterY)
+        local builder = atlas.builder
+        builder.tempBuffer.clear()
+        builder.tempBuffer.reserve((w * h) as usize)
+        for i in 0..w * h { builder.tempBuffer.push(0) }
+        local bitmapPixels = builder.tempBuffer.get(0)
+
+        local (subX, subY) = makeGlyphBitmapSubpixelPrefilter(&data.fontInfo, bitmapPixels, w, h, w, scaleForRasterX,
+            scaleForRasterY, 0.0, 0.0, oversampleH, oversampleV, glyphIndex)
+
+        local ownerFont = baked.ownerFont
+        local first: *FontConfig = *ownerFont.sources.get(0)
+        local refSize = first.sizePixels
+        local offsetsScale = refSize != 0.0 ? baked.size / refSize : 1.0
+        local fontOffX = floorF(src.glyphOffset.x * offsetsScale + 0.5)     // the scaled offset, snapped
+        local fontOffY = floorF(src.glyphOffset.y * offsetsScale + 0.5)
+        fontOffX += subX
+        fontOffY += subY + roundF(baked.ascent)
+        local recipH = 1.0 / (oversampleH as f32 * rasterizerDensity)
+        local recipV = 1.0 / (oversampleV as f32 * rasterizerDensity)
+
+        outGlyph.x0 = box.x0 as f32 * recipH + fontOffX
+        outGlyph.y0 = box.y0 as f32 * recipV + fontOffY
+        outGlyph.x1 = (box.x0 + r.w as i32) as f32 * recipH + fontOffX
+        outGlyph.y1 = (box.y0 + r.h as i32) as f32 * recipV + fontOffY
+        outGlyph.visible = true
+        outGlyph.packId = packId
+        fontAtlasBakedSetFontGlyphBitmap(atlas, baked, src, outGlyph, r, bitmapPixels, TextureFormat.Alpha8, w)
+    }
+
+    return true
+}
+
+global loader: FontLoader = FontLoader {}
+
+/// ImFontAtlasGetFontLoaderForStbTruetype.
+export fn fontAtlasGetFontLoaderForStbTruetype() -> *FontLoader {
+    loader.name = "stb_truetype"
+    loader.fontSrcInit = fontSrcInit
+    loader.fontSrcDestroy = fontSrcDestroy
+    loader.fontSrcGetGlyphIndexFromCodepoint = fontSrcGetGlyphIndexFromCodepoint
+    loader.fontSrcContainsGlyph = fontSrcContainsGlyph
+    loader.fontBakedInit = fontBakedInit
+    loader.fontBakedDestroy = nil
+    loader.fontBakedLoadGlyph = fontBakedLoadGlyph
+    return &loader
+}

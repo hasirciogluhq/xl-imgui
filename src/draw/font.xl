@@ -1,0 +1,512 @@
+// ImFontBaked and ImFont of imgui.h and imgui_draw.cpp: the glyphs of a font at one size, how they are loaded on demand
+// and how they are found. Text layout and rendering are in font_text.xl.
+
+from "std" import assert, Vec
+from "std/mem" import free
+from "../core/types" import Vec2, Vec4, roundF, truncF, clampF
+from "../core/text" import Wchar, CODEPOINT_INVALID
+from "../core/hash" import ID, hashData
+from "../core/storage" import Storage
+from "list" import DrawList
+from "texture" import TextureData, TextureRect, TextureFormat
+from "font_config" import FontConfig, FontGlyph, FontAtlasRectId, newFontGlyph, FONT_ATLAS_RECT_ID_INVALID,
+    FONT_NO_LOAD_GLYPHS, FONT_LOCK_BAKED_SIZES
+from "font_internal" import FontLoader, FontAtlasPostProcessData, FONT_SIZE_THRESHOLD_FOR_LOAD_ADVANCE_X_ONLY_MODE
+from "font_atlas" import FontAtlas
+from "font_atlas_build" import fontAtlasBakedAdd, fontAtlasBakedGetClosestMatch, fontAtlasFontDiscardBakes,
+    fontAtlasBuildSetupFontBakedEllipsis, fontAtlasBuildSetupFontBakedFallback
+from "font_atlas_pack" import fontAtlasPackGetRect, fontAtlasPackDiscardRect, fontAtlasTextureBlockConvert,
+    fontAtlasTextureBlockPostProcess, fontAtlasTextureBlockQueueUpload
+from "font_text" import fontCalcTextSizeEx, fontCalcWordWrapPositionEx, fontRenderChar, fontRenderText
+
+/// IM_FONTGLYPH_INDEX_UNUSED: the glyph was not asked for yet.
+export const FONT_GLYPH_INDEX_UNUSED: u16 = 0xFFFF
+/// IM_FONTGLYPH_INDEX_NOT_FOUND: the font does not have it.
+export const FONT_GLYPH_INDEX_NOT_FOUND: u16 = 0xFFFE
+/// IM_TABSIZE.
+export const TAB_SIZE: f32 = 4.0
+
+const REMAP_GLYPH_IDX_MASK: u32 = 0xFFFF
+const REMAP_FONT_SRC_IDX_SHIFT: u32 = 16
+const REMAP_FONT_SRC_IDX_MASK: u32 = 0xFF0000
+const REMAP_IS_GLYPH_INDEX: u32 = 1 << 31
+
+/// The density of `getFontBaked` that means the current one of the font.
+const CURRENT_DENSITY: f32 = -1.0
+
+/// GetRoundedFontSize.
+export fn roundedFontSize(size: f32) -> f32 { return roundF(size) }
+
+/// ImFontBaked: a font at one size. A pointer to it is only good for the current frame.
+export class FontBaked {
+    /// The advance of each codepoint that was asked for, -1 for the others.
+    indexAdvanceX: Vec<f32>
+    fallbackAdvanceX: f32
+    /// The line height.
+    size: f32
+    rasterizerDensity: f32
+
+    /// Codepoint to index in `glyphs`.
+    indexLookup: Vec<u16>
+    glyphs: Vec<FontGlyph>
+    fallbackGlyphIndex: i32
+
+    /// From the top of a line to the base line, unscaled, and the same below it.
+    ascent: f32
+    descent: f32
+    /// Pixels of its glyphs in the texture. 26 bits.
+    metricsTotalSurface: u32
+    /// Discarded; the next frame removes it.
+    wantDestroy: bool
+    loadNoFallback: bool
+    /// Text measuring loads advances only, and leaves the rendering to the drawing.
+    loadNoRenderOnLayout: bool
+    lastUsedFrame: i32
+    bakedId: ID
+    ownerFont: *Font
+    /// Data of the loader, one part for each source.
+    fontLoaderDatas: *void
+
+    fn init(self) {
+        self.fallbackGlyphIndex = -1
+    }
+
+    fn clearOutputData(self) {
+        self.fallbackAdvanceX = 0.0
+        self.glyphs = Vec<FontGlyph>()
+        self.indexAdvanceX = Vec<f32>()
+        self.indexLookup = Vec<u16>()
+        self.fallbackGlyphIndex = -1
+        self.ascent = 0.0
+        self.descent = 0.0
+        self.metricsTotalSurface = 0
+    }
+
+    /// The glyph of `c`, loaded when needed; the fallback glyph when the font does not have it. The pointer is good
+    /// until the next glyph is loaded.
+    fn findGlyph(self, c: Wchar) -> *FontGlyph {
+        if c as usize < self.indexLookup.length() {
+            local i = *self.indexLookup.get(c as usize)
+            if i == FONT_GLYPH_INDEX_NOT_FOUND { return self.glyphs.get(self.fallbackGlyphIndex as usize) }
+            if i != FONT_GLYPH_INDEX_UNUSED { return self.glyphs.get(i as usize) }
+        }
+        local glyph = fontBakedBuildLoadGlyph(self as *FontBaked, c, nil)
+        return glyph != nil ? glyph : self.glyphs.get(self.fallbackGlyphIndex as usize)
+    }
+
+    /// As `findGlyph`, but nil when the font does not have it.
+    fn findGlyphNoFallback(self, c: Wchar) -> *FontGlyph {
+        if c as usize < self.indexLookup.length() {
+            local i = *self.indexLookup.get(c as usize)
+            if i == FONT_GLYPH_INDEX_NOT_FOUND { return nil }
+            if i != FONT_GLYPH_INDEX_UNUSED { return self.glyphs.get(i as usize) }
+        }
+        self.loadNoFallback = true
+        local glyph = fontBakedBuildLoadGlyph(self as *FontBaked, c, nil)
+        self.loadNoFallback = false
+        return glyph
+    }
+
+    fn getCharAdvance(self, c: Wchar) -> f32 {
+        if c as usize < self.indexAdvanceX.length() {
+            // A missing glyph inside the index has the advance of the fallback already.
+            local x = *self.indexAdvanceX.get(c as usize)
+            if x >= 0.0 { return x }
+        }
+        return fontBakedBuildLoadGlyphAdvanceX(self as *FontBaked, c)
+    }
+
+    fn isGlyphLoaded(self, c: Wchar) -> bool {
+        if c as usize < self.indexLookup.length() {
+            local i = *self.indexLookup.get(c as usize)
+            if i == FONT_GLYPH_INDEX_NOT_FOUND { return false }
+            if i != FONT_GLYPH_INDEX_UNUSED { return true }
+        }
+        return false
+    }
+}
+
+/// ImFont: made by `FontAtlas.addFont` and owned by the atlas. It may be drawn at any size.
+export class Font {
+    /// Cache of the last size. Use `getFontBaked`.
+    lastBaked: *FontBaked
+    ownerAtlas: *FontAtlas
+    flags: u32
+    currentRasterizerDensity: f32
+
+    fontId: ID
+    /// The size given to `addFont`.
+    legacySize: f32
+    /// The sources that are merged into this font: pointers into `FontAtlas.sources`.
+    sources: Vec<*FontConfig>
+    ellipsisChar: Wchar
+    fallbackChar: Wchar
+    /// One bit for each block of 8K codepoints that has a glyph.
+    used8kPagesMap: [u8; 1]
+    /// The ellipsis is made of dots.
+    ellipsisAutoBake: bool
+    remapPairs: Storage
+
+    fn init(self) { }
+
+    fn drop(self) {
+        self.clearOutputData()
+    }
+
+    fn clearOutputData(self) {
+        if self.ownerAtlas != nil { fontAtlasFontDiscardBakes(self.ownerAtlas, self as *Font, 0) }
+        self.used8kPagesMap[0] = 0
+        self.lastBaked = nil
+    }
+
+    fn isLoaded(self) -> bool { return self.ownerAtlas != nil }
+
+    fn getDebugName(self) -> str {
+        if self.sources.length() == 0 { return "<unknown>" }
+        local src: *FontConfig = *self.sources.get(0)
+        return src.nameText()
+    }
+
+    /// Whether no glyph of the range was loaded.
+    fn isGlyphRangeUnused(self, cBegin: u32, cLast: u32) -> bool {
+        local pageBegin = cBegin / 8192
+        local pageLast = cLast / 8192
+        local pageN = pageBegin
+        while pageN <= pageLast {
+            if (pageN >> 3) < 1 {
+                if (self.used8kPagesMap[(pageN >> 3) as usize] as u32 & (1 << (pageN & 7))) != 0 { return false }
+            }
+            pageN += 1
+        }
+        return true
+    }
+
+    /// Whether a source has the character. Not fast.
+    fn isGlyphInFont(self, c: Wchar) -> bool {
+        local atlas = self.ownerAtlas
+        local srcCodepoint = c
+        local srcFontIdx: i32 = -1
+        local srcGlyphIdx: i32 = -1
+        fontAtlasFontHookRemapCodepoint(self as *Font, c, &srcCodepoint, &srcFontIdx, &srcGlyphIdx)
+        if srcFontIdx != -1 {
+            local src: *FontConfig = *self.sources.get(srcFontIdx as usize)
+            local loader = src.fontLoader != nil ? src.fontLoader : atlas.fontLoader
+            return loader.fontSrcContainsGlyph != nil ? loader.fontSrcContainsGlyph(atlas, src, srcGlyphIdx) : false
+        }
+        for i in 0..self.sources.length() {
+            local src: *FontConfig = *self.sources.get(i)
+            local loader = src.fontLoader != nil ? src.fontLoader : atlas.fontLoader
+            if loader.fontSrcGetGlyphIndexFromCodepoint(atlas, src, c) != 0 { return true }
+        }
+        return false
+    }
+
+    /// Draws `fromCodepoint` with the glyph of `toCodepoint`.
+    fn addRemapCodepoint(self, fromCodepoint: Wchar, toCodepoint: Wchar) {
+        self.remapPairs.setInt(fromCodepoint, toCodepoint as i32)
+    }
+
+    /// Draws `fromCodepoint` with glyph `glyphIdx` of the font file of source `fontSrcIdx` (-1: the last source).
+    fn addRemapCodepointToGlyphIndex(self, fromCodepoint: Wchar, fontSrcIdx: i32, glyphIdx: i32) {
+        if fontSrcIdx == -1 { fontSrcIdx = self.sources.length() as i32 - 1 }
+        assert!(fontSrcIdx >= 0 && fontSrcIdx < self.sources.length() as i32
+            && ((fontSrcIdx as u32 << REMAP_FONT_SRC_IDX_SHIFT) & ~REMAP_FONT_SRC_IDX_MASK) == 0)
+        assert!(glyphIdx >= 0 && (glyphIdx as u32 & ~REMAP_GLYPH_IDX_MASK) == 0)
+        local data: u32 = glyphIdx as u32 | (fontSrcIdx as u32 << REMAP_FONT_SRC_IDX_SHIFT) | REMAP_IS_GLYPH_INDEX
+        self.remapPairs.setInt(fromCodepoint, data as i32)
+    }
+
+    /// GetFontBaked: the font at `size` pixels, made on demand; nil for a locked atlas without any. A negative
+    /// `density` is the current one. The pointer is only good for the current frame.
+    fn getFontBaked(self, size: f32, density: f32 = CURRENT_DENSITY) -> *FontBaked {
+        local baked = self.lastBaked
+
+        // Other callers than PushFont do not round.
+        size = roundedFontSize(size)
+
+        if density < 0.0 { density = self.currentRasterizerDensity }
+        if baked != nil && baked.size == size && baked.rasterizerDensity == density { return baked }
+
+        local atlas = self.ownerAtlas
+        local builder = atlas.builder
+        baked = fontAtlasBakedGetOrAdd(atlas, self as *Font, size, density)
+        if baked == nil { return nil }
+        baked.lastUsedFrame = builder.frameCount
+        self.lastBaked = baked
+        return baked
+    }
+
+    /// CalcTextSizeA: the size of `text`. It stops before `maxWidth` (FLT_MAX for none); a `wrapWidth` above 0 wraps
+    /// words. `outRemaining` takes the number of bytes that were measured.
+    fn calcTextSizeA(self, size: f32, maxWidth: f32, wrapWidth: f32, text: str, outRemaining: *usize = nil) -> Vec2 {
+        return fontCalcTextSizeEx(self as *Font, size, maxWidth, wrapWidth, text, text.len, 0, outRemaining, nil)
+    }
+
+    /// Where to wrap `text`: the number of bytes of its first line.
+    fn calcWordWrapPosition(self, size: f32, text: str, wrapWidth: f32) -> usize {
+        return fontCalcWordWrapPositionEx(self as *Font, size, text, wrapWidth, 0)
+    }
+
+    /// RenderChar. The texture of the atlas must be bound.
+    fn renderChar(self, drawList: *DrawList, size: f32, pos: Vec2, col: u32, c: Wchar, cpuFineClip: *Vec4 = nil) {
+        fontRenderChar(self as *Font, drawList, size, pos, col, c, cpuFineClip)
+    }
+
+    /// RenderText. The texture of the atlas must be bound. Use `DrawList.addText`.
+    fn renderText(self, drawList: *DrawList, size: f32, pos: Vec2, col: u32, clipRect: Vec4, text: str,
+        wrapWidth: f32 = 0.0, flags: u32 = 0) {
+        fontRenderText(self as *Font, drawList, size, pos, col, clipRect, text, wrapWidth, flags)
+    }
+}
+
+// Whether a source takes a codepoint. `glyphExcludeRanges` is a small list.
+fn fontAtlasBuildAcceptCodepointForSource(src: *FontConfig, codepoint: Wchar) -> bool {
+    local excludeList = src.glyphExcludeRanges
+    if excludeList == nil { return true }
+    local n: usize = 0
+    while excludeList[n] != 0 {
+        if codepoint >= excludeList[n] && codepoint <= excludeList[n + 1] { return false }
+        n += 2
+    }
+    return true
+}
+
+/// ImFontBaked_BuildGrowIndex.
+export fn fontBakedBuildGrowIndex(baked: *FontBaked, newSize: usize) {
+    assert!(baked.indexAdvanceX.length() == baked.indexLookup.length())
+    if newSize <= baked.indexLookup.length() { return }
+    baked.indexAdvanceX.reserve(newSize)
+    baked.indexLookup.reserve(newSize)
+    while baked.indexLookup.length() < newSize {
+        baked.indexAdvanceX.push(-1.0)
+        baked.indexLookup.push(FONT_GLYPH_INDEX_UNUSED)
+    }
+}
+
+fn fontAtlasFontHookRemapCodepoint(font: *Font, codepoint: Wchar, outCodepoint: *Wchar, outFontSrcIdx: *i32,
+    outGlyphIdx: *i32) {
+    if font.remapPairs.data.length() == 0 { return }
+    local data = font.remapPairs.getInt(codepoint, codepoint as i32) as u32
+    if (data & REMAP_IS_GLYPH_INDEX) != 0 {
+        *outCodepoint = 0xFFFF
+        *outFontSrcIdx = ((data & REMAP_FONT_SRC_IDX_MASK) >> REMAP_FONT_SRC_IDX_SHIFT) as i32
+        *outGlyphIdx = (data & REMAP_GLYPH_IDX_MASK) as i32
+        return
+    }
+    *outCodepoint = data as Wchar   // only a Wchar was stored
+}
+
+/// ImFontBaked_BuildLoadGlyph: loads the glyph of `codepoint` from the sources; nil when none has it. With
+/// `onlyLoadAdvanceX` it only stores the advance there, and returns nil.
+fn fontBakedBuildLoadGlyph(baked: *FontBaked, codepoint: Wchar, onlyLoadAdvanceX: *f32) -> *FontGlyph {
+    local font = baked.ownerFont
+    local atlas = font.ownerAtlas
+    if atlas.locked || (font.flags & FONT_NO_LOAD_GLYPHS) != 0 {
+        // Lazily load the fallback glyph.
+        if baked.fallbackGlyphIndex == -1 && !baked.loadNoFallback { fontAtlasBuildSetupFontBakedFallback(baked) }
+        if onlyLoadAdvanceX != nil { *onlyLoadAdvanceX = baked.fallbackAdvanceX }
+        return nil
+    }
+
+    // Remapping.
+    local srcCodepoint = codepoint
+    local srcFontIdx: i32 = -1
+    local srcGlyphIdx: i32 = -1
+    fontAtlasFontHookRemapCodepoint(font, codepoint, &srcCodepoint, &srcFontIdx, &srcGlyphIdx)
+
+    if codepoint == font.ellipsisChar && font.ellipsisAutoBake {
+        local glyph = fontAtlasBuildSetupFontBakedEllipsis(atlas, baked)
+        if glyph != nil { return glyph }
+    }
+
+    // Ask the loader.
+    local nextLoaderData = baked.fontLoaderDatas as usize
+    for n in 0..font.sources.length() {
+        local src: *FontConfig = *font.sources.get(n)
+        local loader = src.fontLoader != nil ? src.fontLoader : atlas.fontLoader
+        local data = nextLoaderData as *void
+        nextLoaderData += loader.fontBakedSrcLoaderDataSize
+
+        local glyphIndex: i32 = 0
+        if srcCodepoint != 0xFFFF {
+            if src.glyphExcludeRanges != nil && !fontAtlasBuildAcceptCodepointForSource(src, srcCodepoint) { continue }
+            glyphIndex = loader.fontSrcGetGlyphIndexFromCodepoint(atlas, src, srcCodepoint)
+        } else {
+            if n as i32 != srcFontIdx { continue }
+            glyphIndex = srcGlyphIdx
+        }
+        if glyphIndex == 0 { continue }
+
+        if onlyLoadAdvanceX == nil {
+            local glyphBuf = newFontGlyph()
+            glyphBuf.codepoint = codepoint
+            if !loader.fontBakedLoadGlyph(atlas, src, baked, data, glyphIndex, &glyphBuf, nil) { continue }
+            glyphBuf.sourceIdx = n as u32
+            return fontAtlasBakedAddFontGlyph(atlas, baked, src, &glyphBuf)
+        }
+        // Metrics only. It is rendered and packed later.
+        if !loader.fontBakedLoadGlyph(atlas, src, baked, data, glyphIndex, nil, onlyLoadAdvanceX) { continue }
+        *onlyLoadAdvanceX = fontAtlasBakedAddFontGlyphAdvancedX(atlas, baked, src, codepoint, *onlyLoadAdvanceX)
+        return nil
+    }
+
+    // Lazily load the fallback glyph.
+    if baked.loadNoFallback { return nil }
+    if baked.fallbackGlyphIndex == -1 { fontAtlasBuildSetupFontBakedFallback(baked) }
+
+    // Mark it as not found, so that it is not searched twice.
+    fontBakedBuildGrowIndex(baked, codepoint as usize + 1)
+    *baked.indexAdvanceX.get(codepoint as usize) = baked.fallbackAdvanceX
+    *baked.indexLookup.get(codepoint as usize) = FONT_GLYPH_INDEX_NOT_FOUND
+    if onlyLoadAdvanceX != nil { *onlyLoadAdvanceX = baked.fallbackAdvanceX }
+    return nil
+}
+
+/// ImFontBaked_BuildLoadGlyphAdvanceX.
+export fn fontBakedBuildLoadGlyphAdvanceX(baked: *FontBaked, codepoint: Wchar) -> f32 {
+    if baked.size >= FONT_SIZE_THRESHOLD_FOR_LOAD_ADVANCE_X_ONLY_MODE || baked.loadNoRenderOnLayout {
+        // The advance for measuring first; the rest when it is drawn.
+        local onlyAdvanceX: f32 = 0.0
+        local glyph = fontBakedBuildLoadGlyph(baked, codepoint, &onlyAdvanceX)
+        return glyph != nil ? glyph.advanceX : onlyAdvanceX
+    }
+    local glyph = fontBakedBuildLoadGlyph(baked, codepoint, nil)
+    return glyph != nil ? glyph.advanceX : baked.fallbackAdvanceX
+}
+
+/// ImFontAtlasBakedAddFontGlyph: copies a glyph into `baked`. With a source, its advance limits and snapping apply.
+export fn fontAtlasBakedAddFontGlyph(atlas: *FontAtlas, baked: *FontBaked, src: *FontConfig,
+    inGlyph: *FontGlyph) -> *FontGlyph {
+    local glyphIdx = baked.glyphs.length()
+    baked.glyphs.push(*inGlyph)
+    local glyph = baked.glyphs.get(glyphIdx)
+    assert!(baked.glyphs.length() < 0xFFFE, "too many glyphs")   // the index is 16 bits, with two reserved
+
+    // Texture coordinates from the packed rectangle.
+    if glyph.packId != FONT_ATLAS_RECT_ID_INVALID {
+        local r = fontAtlasPackGetRect(atlas, glyph.packId)
+        assert!(glyph.u0 == 0.0 && glyph.v0 == 0.0 && glyph.u1 == 0.0 && glyph.v1 == 0.0)
+        glyph.u0 = r.x as f32 * atlas.texUvScale.x
+        glyph.v0 = r.y as f32 * atlas.texUvScale.y
+        glyph.u1 = (r.x as i32 + r.w as i32) as f32 * atlas.texUvScale.x
+        glyph.v1 = (r.y as i32 + r.h as i32) as f32 * atlas.texUvScale.y
+        baked.metricsTotalSurface = (baked.metricsTotalSurface + r.w as u32 * r.h as u32) & 0x3FFFFFF
+    }
+
+    if src != nil {
+        // Clamp and recenter.
+        local ownerFont = baked.ownerFont
+        local first: *FontConfig = *ownerFont.sources.get(0)
+        local refSize = first.sizePixels
+        local offsetsScale = refSize != 0.0 ? baked.size / refSize : 1.0
+        local advanceX = clampF(glyph.advanceX, src.glyphMinAdvanceX * offsetsScale,
+            src.glyphMaxAdvanceX * offsetsScale)
+        if advanceX != glyph.advanceX {
+            local charOffX = src.pixelSnapH ? truncF((advanceX - glyph.advanceX) * 0.5)
+                : (advanceX - glyph.advanceX) * 0.5
+            glyph.x0 += charOffX
+            glyph.x1 += charOffX
+        }
+
+        if src.pixelSnapH { advanceX = roundF(advanceX) }
+
+        glyph.advanceX = advanceX + src.glyphExtraAdvanceX
+    }
+    if glyph.colored {
+        atlas.texData.useColors = true
+        atlas.texPixelsUseColors = true
+    }
+
+    // Lookup tables.
+    local codepoint = glyph.codepoint as usize
+    fontBakedBuildGrowIndex(baked, codepoint + 1)
+    *baked.indexAdvanceX.get(codepoint) = glyph.advanceX
+    *baked.indexLookup.get(codepoint) = glyphIdx as u16
+    local pageN = codepoint / 8192
+    local ownerFont = baked.ownerFont
+    ownerFont.used8kPagesMap[pageN >> 3] |= (1 << (pageN & 7)) as u8
+
+    return glyph
+}
+
+/// ImFontAtlasBakedAddFontGlyphAdvancedX: stores an advance without a glyph, and returns it as stored.
+export fn fontAtlasBakedAddFontGlyphAdvancedX(atlas: *FontAtlas, baked: *FontBaked, src: *FontConfig,
+    codepoint: Wchar, advanceX: f32) -> f32 {
+    if src != nil {
+        local ownerFont = baked.ownerFont
+        local first: *FontConfig = *ownerFont.sources.get(0)
+        local refSize = first.sizePixels
+        local offsetsScale = refSize != 0.0 ? baked.size / refSize : 1.0
+        advanceX = clampF(advanceX, src.glyphMinAdvanceX * offsetsScale, src.glyphMaxAdvanceX * offsetsScale)
+
+        if src.pixelSnapH { advanceX = roundF(advanceX) }
+
+        advanceX += src.glyphExtraAdvanceX
+    }
+
+    fontBakedBuildGrowIndex(baked, codepoint as usize + 1)
+    *baked.indexAdvanceX.get(codepoint as usize) = advanceX
+    return advanceX
+}
+
+/// ImFontAtlasBakedSetFontGlyphBitmap: copies the bitmap of a glyph into the texture, post-processes it and queues the
+/// update for the renderer.
+export fn fontAtlasBakedSetFontGlyphBitmap(atlas: *FontAtlas, baked: *FontBaked, src: *FontConfig, glyph: *FontGlyph,
+    r: *TextureRect, srcPixels: *u8, srcFmt: TextureFormat, srcPitch: i32) {
+    local tex = atlas.texData
+    assert!(r.x as i32 + r.w as i32 <= tex.width && r.y as i32 + r.h as i32 <= tex.height)
+    fontAtlasTextureBlockConvert(srcPixels, srcFmt, srcPitch, tex.pixelsAt(r.x as i32, r.y as i32), tex.format,
+        tex.pitch(), r.w as i32, r.h as i32)
+    local ppData = FontAtlasPostProcessData {
+        fontAtlas: atlas,
+        font: baked.ownerFont,
+        fontSrc: src,
+        fontBaked: baked,
+        glyph: glyph,
+        pixels: tex.pixelsAt(r.x as i32, r.y as i32) as *void,
+        format: tex.format,
+        pitch: tex.pitch(),
+        width: r.w as i32,
+        height: r.h as i32,
+    }
+    fontAtlasTextureBlockPostProcess(&ppData)
+    fontAtlasTextureBlockQueueUpload(atlas, tex, r.x as i32, r.y as i32, r.w as i32, r.h as i32)
+}
+
+/// ImFontAtlasBakedGetId.
+export fn fontAtlasBakedGetId(fontId: ID, bakedSize: f32, rasterizerDensity: f32) -> ID {
+    local data = BakedKey { fontId: fontId, bakedSize: bakedSize, rasterizerDensity: rasterizerDensity }
+    return hashData(&data as *void as *u8, sizeOf(BakedKey))
+}
+
+@repr(c) struct BakedKey { fontId: ID, bakedSize: f32, rasterizerDensity: f32 }
+
+/// ImFontAtlasBakedGetOrAdd.
+export fn fontAtlasBakedGetOrAdd(atlas: *FontAtlas, font: *Font, fontSize: f32,
+    fontRasterizerDensity: f32) -> *FontBaked {
+    assert!(fontSize > 0.0 && fontRasterizerDensity > 0.0)
+    local bakedId = fontAtlasBakedGetId(font.fontId, fontSize, fontRasterizerDensity)
+    local builder = atlas.builder
+    local pBakedInMap = builder.bakedMap.getVoidPtrRef(bakedId)
+    local baked = *pBakedInMap as *FontBaked
+    if baked != nil {
+        assert!(baked.size == fontSize && baked.ownerFont == font && baked.bakedId == bakedId)
+        return baked
+    }
+
+    // A locked atlas takes the closest size.
+    if (font.flags & FONT_LOCK_BAKED_SIZES) != 0 || atlas.locked {
+        baked = fontAtlasBakedGetClosestMatch(atlas, font, fontSize, fontRasterizerDensity)
+        if baked != nil { return baked }
+        if atlas.locked {
+            // Locked because the renderer has no texture support.
+            assert!(!atlas.locked, "Cannot use dynamic font size with a locked ImFontAtlas!")
+            return nil
+        }
+    }
+
+    baked = fontAtlasBakedAdd(atlas, font, fontSize, fontRasterizerDensity, bakedId)
+    // The new baked may have added keys: take the place again.
+    *builder.bakedMap.getVoidPtrRef(bakedId) = baked as *void
+    return baked
+}

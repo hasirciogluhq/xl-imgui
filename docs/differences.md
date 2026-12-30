@@ -19,14 +19,16 @@ xlang has modules, so the prefixes are dropped: `ImVec2` is `Vec2`, `ImDrawList`
 ## Draw list (`src/draw/list.xl`, `data.xl`, `texture.xl`)
 
 - Ported: rectangles without rounding, multi-color rectangles, filled triangles, anti-aliased convex polygons, images,
-  clip rectangles, the texture stack and draw callbacks.
-- Missing: the channel splitter, paths, rounding, lines, circles, curves, text, `_TryMergeDrawCmds`, `_SetTexture`.
+  text, clip rectangles, the texture stack and draw callbacks.
+- Missing: the channel splitter, paths, rounding, lines, circles, curves, `_TryMergeDrawCmds`, the render helpers
+  (`RenderArrow` and the rest). The atlas bakes the anti-aliased lines and round corners, but nothing draws with them
+  yet, and `DrawListSharedData` has no circle or curve fields.
 - `_CmdHeader` is three fields instead of a struct.
 - No asserts for the 64K vertex limit of 16-bit indices or for the clip rectangle.
 - `primReserve` pushes the elements one by one and the temporary buffer is refilled for every polygon (slow).
 - `DrawData` has no `valid` or `frameCount`, and the caller sets the display fields and `textures` itself.
-- `TextureData` keeps its pixels and updates in vectors. Nothing queues updates or counts unused frames yet: that is
-  the work of the font atlas and the context.
+- `TextureData` keeps its pixels and updates in vectors. No `ImTextureDataGetStatusName` or `GetFormatName`, and no
+  log of the texture requests.
 - `PlatformIO` has the renderer part only, without `DrawCallback_SetSamplerFromTex` (the Metal backend has none).
 - `sqrtF` uses `std/math` `sqrt`, a Newton iteration in `f64`. It matched on the tested input, but it is not proven to
   round like `sqrtf`, and it is slow.
@@ -36,6 +38,24 @@ xlang has modules, so the prefixes are dropped: `ImVec2` is `Vec2`, `ImDrawList`
 - `stbrp_setup_heuristic` is not ported, as ImGui does not call it.
 - Pointer and count pairs are slices, and `packRects` returns `bool`.
 - As in C, a `Context` points into itself and into its nodes: neither may move while in use.
+
+## Fonts and text (`src/draw/font*.xl`, `src/core/fonts.xl`)
+
+- There is no context. `FontContext` stands in for it: one atlas, one `DrawListSharedData`, the font stack and the
+  textures of each frame. It has no `FontScaleMain`, `FontScaleDpi` or window scale, no `UserTextures`, and no check
+  that the atlas changes inside a frame. The program sets the pixel density and `FontContext.drawList` itself.
+- Removing a font updates the draw list data only: `FontContext.fontDefault` and its font stack keep the old pointer.
+- `fontAtlasHeuristicShouldUseDefaultVectorFont` is always true, as in the original without a context. With a context
+  the original takes ProggyClean when the text is smaller than 15 pixels, as on a display that is not retina.
+- Text is a `str`, not a begin and an end pointer: positions in it are byte offsets, and a NUL inside it does not end
+  it.
+- Only the 16-bit `Wchar` (no `IMGUI_USE_WCHAR32`), and only the stb_truetype loader (no FreeType).
+- Obsolete API is not ported: `GetTexDataAsAlpha8`/`RGBA32`, `Build`, `AddCustomRectFontGlyph`, `Font::Scale`,
+  `PixelSnapV`, the old `TexID`.
+- A font file that cannot be loaded prints a line instead of `IM_ASSERT_USER_ERROR`. No debug log.
+- The bit fields of a glyph are plain fields, and the baked fonts are a vector of pointers instead of
+  `ImStableVector`.
+- `cosf`, `sinf` and `acosf` are `std/math` in `f64`, narrowed; they matched on the tested input only.
 
 ## TrueType (`src/stb/truetype*.xl`)
 
@@ -64,6 +84,6 @@ It does what `imgui_impl_metal` does. What differs:
 
 ## Example (`examples/shapes.xl`)
 
-It makes its own white texture for the shapes; with the context it comes from the font atlas.
+It drives the fonts with `FontContext` by hand.
 The button, the click counter and the slider are written by hand. They are not widgets and go away with the core.
 The Metal setup (device, layer, render pass) is in the example, as in the `main.mm` of the original examples.

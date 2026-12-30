@@ -1,0 +1,157 @@
+// The font declarations of imgui_internal.h: the loader interface, the builder and the rectangle ids.
+
+from "std" import assert, Vec
+from "../core/types" import Vec4
+from "../core/storage" import Storage
+from "../stb/rectpack" import Context, Node
+from "texture" import TextureRect, TextureFormat
+from "font_config" import FontConfig, FontAtlasRectId, FontGlyph
+from "font_atlas" import FontAtlas
+from "font" import Font, FontBaked
+
+/// IMGUI_FONT_SIZE_MAX.
+export const FONT_SIZE_MAX: f32 = 512.0
+/// From this size on, a glyph is only rendered when it is drawn.
+export const FONT_SIZE_THRESHOLD_FOR_LOAD_ADVANCE_X_ONLY_MODE: f32 = 128.0
+
+/// IM_DRAWLIST_TEX_LINES_WIDTH_MAX: the widest line with a baked texture.
+export const TEX_LINES_WIDTH_MAX = 32
+export const TEX_LINES_DETAILED_WIDTH = 4
+export const TEX_LINES_SAMPLE_COUNT = 4
+export const TEX_LINES_DETAILED_WIDTH_COUNT = (TEX_LINES_DETAILED_WIDTH - 1) * TEX_LINES_SAMPLE_COUNT + 1
+export const TEX_CORNERS_ROUNDING_MAX = 16
+/// 0 is filled, 1 to 3 are stroke thicknesses.
+export const TEX_CORNERS_THICKNESS_MAX = 4
+
+/// ImFontLoader: the hooks of a font backend. A nil hook is not needed, except the two that are marked.
+export struct FontLoader {
+    name: str
+    loaderInit: fn(*FontAtlas) -> bool
+    loaderShutdown: fn(*FontAtlas)
+    fontSrcInit: fn(*FontAtlas, *FontConfig) -> bool
+    fontSrcDestroy: fn(*FontAtlas, *FontConfig)
+    /// Required.
+    fontSrcGetGlyphIndexFromCodepoint: fn(*FontAtlas, *FontConfig, u16) -> i32
+    fontSrcContainsGlyph: fn(*FontAtlas, *FontConfig, i32) -> bool
+    fontBakedInit: fn(*FontAtlas, *FontConfig, *FontBaked, *void) -> bool
+    fontBakedDestroy: fn(*FontAtlas, *FontConfig, *FontBaked, *void)
+    /// Required. With a nil glyph it only gives the advance.
+    fontBakedLoadGlyph: fn(*FontAtlas, *FontConfig, *FontBaked, *void, i32, *FontGlyph, *f32) -> bool
+    /// Bytes of loader data for each baked and source.
+    fontBakedSrcLoaderDataSize: usize
+}
+
+const RECT_ID_INDEX_MASK: i32 = 0x0007FFFF
+const RECT_ID_GENERATION_MASK: i32 = 0x3FF00000
+const RECT_ID_GENERATION_SHIFT: i32 = 20
+/// The largest generation an id holds.
+export const RECT_ID_GENERATION_MAX: u32 = 0x3FF
+
+export fn fontAtlasRectIdGetIndex(id: FontAtlasRectId) -> i32 { return id & RECT_ID_INDEX_MASK }
+
+export fn fontAtlasRectIdGetGeneration(id: FontAtlasRectId) -> u32 {
+    return ((id & RECT_ID_GENERATION_MASK) >> RECT_ID_GENERATION_SHIFT) as u32
+}
+
+export fn fontAtlasRectIdMake(indexIdx: i32, genIdx: u32) -> FontAtlasRectId {
+    assert!(indexIdx >= 0 && indexIdx <= RECT_ID_INDEX_MASK && genIdx <= RECT_ID_GENERATION_MAX)
+    return indexIdx | (genIdx as i32 << RECT_ID_GENERATION_SHIFT)
+}
+
+/// ImFontAtlasRectEntry: the indirection from an id to its rectangle, which may move.
+export struct FontAtlasRectEntry {
+    /// Used: the index into `rects`. Free: the next free entry, or -1.
+    targetIndex: i32
+    /// Raised each time the entry is used again, so that an old id is told apart. 10 bits.
+    generation: u32
+    isUsed: bool
+}
+
+/// ImFontAtlasPostProcessData.
+export struct FontAtlasPostProcessData {
+    fontAtlas: *FontAtlas
+    font: *Font
+    fontSrc: *FontConfig
+    fontBaked: *FontBaked
+    glyph: *FontGlyph
+    pixels: *void
+    format: TextureFormat
+    pitch: i32
+    width: i32
+    height: i32
+}
+
+/// ImFontAtlasBuilder: the state of incremental packing and building. It must not move: `packContext` points into
+/// itself.
+export class FontAtlasBuilder {
+    packContext: Context
+    packNodes: Vec<Node>
+    rects: Vec<TextureRect>
+    rectsIndex: Vec<FontAtlasRectEntry>
+    /// Scratch of the loader.
+    tempBuffer: Vec<u8>
+    rectsIndexFreeListStart: i32
+    rectsPackedCount: i32
+    /// In pixels, to estimate the size of a compacted texture.
+    rectsPackedSurface: i32
+    rectsDiscardedCount: i32
+    rectsDiscardedSurface: i32
+    frameCount: i32
+    /// The largest rectangle to pack, in effect the smallest texture.
+    maxRectSizeX: i32
+    maxRectSizeY: i32
+    maxRectBoundsX: i32
+    maxRectBoundsY: i32
+    lockDisableResize: bool
+    /// Set when a renderer without texture support made the atlas load everything at once.
+    preloadedAllGlyphsRanges: bool
+    /// -1, or whether `addFontDefault` took the vector font.
+    loadedFontDefaultAsVector: i8
+
+    /// Every baked, in the order they were added. Owned.
+    bakedPool: Vec<*FontBaked>
+    /// Baked id to *FontBaked.
+    bakedMap: Storage
+    bakedDiscardedCount: i32
+
+    /// The white pixel and the mouse cursors.
+    packIdMouseCursors: FontAtlasRectId
+    packIdLinesTexData: FontAtlasRectId
+    packIdLineFractTexData: FontAtlasRectId
+    packIdCornersTexData: FontAtlasRectId
+
+    /// (u0, u1, v, 1 / thickness) of the baked anti-aliased lines.
+    texUvLines: [Vec4; TEX_LINES_WIDTH_MAX + 1 + TEX_LINES_DETAILED_WIDTH_COUNT]
+    /// (u0, v0, u1, v1) of the baked round corners.
+    texUvCorners: [Vec4; TEX_CORNERS_ROUNDING_MAX * TEX_CORNERS_THICKNESS_MAX]
+
+    fn init(self) {
+        self.frameCount = -1
+        self.rectsIndexFreeListStart = -1
+        self.loadedFontDefaultAsVector = -1
+        self.packIdMouseCursors = -1
+        self.packIdLinesTexData = -1
+        self.packIdLineFractTexData = -1
+        self.packIdCornersTexData = -1
+    }
+
+    fn drop(self) {
+        for i in 0..self.bakedPool.length() {
+            local baked: *FontBaked = *self.bakedPool.get(i)
+            delete baked
+        }
+    }
+}
+
+#if test
+from "std" import assert
+
+@test fn aRectIdKeepsItsIndexAndGeneration() {
+    local id = fontAtlasRectIdMake(0x7FFFF, RECT_ID_GENERATION_MAX)
+    assert!(id > 0)
+    assert!(fontAtlasRectIdGetIndex(id) == 0x7FFFF && fontAtlasRectIdGetGeneration(id) == RECT_ID_GENERATION_MAX)
+    local refused = false
+    try { fontAtlasRectIdMake(0x80000, 0) } catch e { refused = true }
+    assert!(refused)
+}
+#endif

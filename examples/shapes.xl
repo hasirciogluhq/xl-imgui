@@ -1,17 +1,18 @@
 // The first thing to see: a window of xl-window, its mouse in ImGuiIO, a draw list and the Metal renderer. macOS only.
 //
 // The square follows the mouse, the button changes its color under the mouse and counts clicks, the wheel moves the bar,
-// and the pink rectangle is cut by a clip rectangle. There is no text yet; the clicks are printed.
+// and the pink rectangle is cut by a clip rectangle. The text uses the default font of the atlas, which also holds the
+// white pixel of the shapes; the clicks are printed too.
 //
 // Arguments: `--frames N` exits after N frames (for automated runs).
 
-from "std" import println, Option, Result, String
+from "std" import println, format, Option, Result, String
 from "std/str" import eq, fromC
 from "std/str/num" import toI64
 from "github.com/hasirciogluhq/xl-window" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId,
     WindowEvent, RawWindowHandle, windowAttributes, logical
-from "../src" import IO, PlatformIO, DrawList, DrawListSharedData, DrawData, TextureData, TextureFormat, vec2, col32,
-    BACKEND_RENDERER_HAS_VTX_OFFSET, DRAW_USE_VTX_OFFSET
+from "../src" import IO, PlatformIO, DrawList, DrawListSharedData, DrawData, FontAtlas, FontContext, vec2, col32,
+    BACKEND_RENDERER_HAS_TEXTURES, BACKEND_RENDERER_HAS_VTX_OFFSET, DRAW_USE_VTX_OFFSET, COL32_WHITE, FLT_MAX
 from "../src/backends/xlwindow" import processEvent, newFrame
 from "../src/backends/metal" import Renderer
 from "../src/backends/metal/api" import MTLCreateSystemDefaultDevice, MTLClearColor, NSSize, cls, send, sel, send1,
@@ -28,9 +29,10 @@ class App : ApplicationHandler {
     renderer: *Renderer
     io: *IO
     platformIo: *PlatformIO
-    /// One white texel for the shapes, until the font atlas brings its own.
-    white: *TextureData
+    atlas: *FontAtlas
     shared: *DrawListSharedData
+    /// The fonts of each frame, until the context comes.
+    fonts: *FontContext
     list: *DrawList
     data: *DrawData
     lastNanos: i64
@@ -85,11 +87,6 @@ class App : ApplicationHandler {
         if (self.io.backendFlags & BACKEND_RENDERER_HAS_VTX_OFFSET) != 0 {
             self.shared.initialDrawFlags |= DRAW_USE_VTX_OFFSET
         }
-        self.white.create(TextureFormat.RGBA32, 1, 1)
-        for i in 0..4 { *self.white.pixels.get(i as usize) = 255 }
-        self.white.refCount = 1
-        self.platformIo.textures.push(self.white)
-        self.shared.texUvWhitePixel = vec2(0.5, 0.5)
         return true
     }
 
@@ -120,12 +117,13 @@ class App : ApplicationHandler {
         local io = self.io
         local list = self.list
         list.resetForNewFrame()
-        list.pushTexture(self.white.texRef())
+        list.pushTexture(self.atlas.texRef)
         list.pushClipRect(vec2(0.0, 0.0), io.displaySize)
 
         list.addRectFilled(vec2(40.0, 40.0), vec2(360.0, 260.0), col32(36, 36, 44, 255))
         list.addRectFilledMultiColor(vec2(40.0, 40.0), vec2(360.0, 64.0), col32(41, 74, 122, 255),
             col32(66, 150, 250, 255), col32(66, 150, 250, 255), col32(41, 74, 122, 255))
+        list.addText(vec2(48.0, 45.0), COL32_WHITE, "xl-imgui: shapes")
 
         local m = io.mousePos
         local hovered = m.x >= 60.0 && m.x < 220.0 && m.y >= 90.0 && m.y < 130.0
@@ -137,6 +135,10 @@ class App : ApplicationHandler {
         self.wasDown = down && (hovered || self.wasDown)
         local color = hovered ? (down ? col32(15, 135, 250, 255) : col32(66, 150, 250, 255)) : col32(55, 90, 140, 255)
         list.addRectFilled(vec2(60.0, 90.0), vec2(220.0, 130.0), color)
+        local label = self.fonts.font.calcTextSizeA(self.fonts.fontSize, FLT_MAX, 0.0, "Button")
+        list.addText(vec2(140.0 - label.x * 0.5, 110.0 - label.y * 0.5), COL32_WHITE, "Button")
+        local count = format("clicks: {}", self.clicks)
+        list.addText(vec2(232.0, 104.0), COL32_WHITE, count.asStr())
 
         // One mark for each click.
         for i in 0..self.clicks % 16 {
@@ -157,6 +159,12 @@ class App : ApplicationHandler {
         list.addRectFilled(vec2(40.0, 200.0), vec2(330.0, 300.0), col32(230, 90, 150, 255))
         list.popClipRect()
 
+        self.fonts.pushFont(nil, 26.0)
+        list.addText(vec2(40.0, 275.0), col32(250, 190, 60, 255), "Hello from the font atlas")
+        self.fonts.popFont()
+        list.addText(nil, 0.0, vec2(40.0, 310.0), col32(200, 200, 210, 255),
+            "This paragraph wraps at 320 units. The glyphs are baked into the atlas when they are first drawn.", 320.0)
+
         if m.x >= 0.0 && m.y >= 0.0 {
             list.addRectFilled(vec2(m.x - 6.0, m.y - 6.0), vec2(m.x + 6.0, m.y + 6.0), col32(255, 255, 255, 180))
         }
@@ -169,7 +177,10 @@ class App : ApplicationHandler {
         self.lastNanos = now
         newFrame(self.io, self.window, delta)
         self.io.updateInputEvents()
+        self.fonts.newFrame((self.io.backendFlags & BACKEND_RENDERER_HAS_TEXTURES) != 0)
+        self.fonts.setPixelDensity(self.io.displayFramebufferScale.x)
         self.ui()
+        self.fonts.endFrame(self.platformIo)
 
         self.data.clear()
         self.data.displaySize = self.io.displaySize
@@ -220,10 +231,13 @@ class App : ApplicationHandler {
     defer delete app.io
     app.platformIo = new PlatformIO()
     defer delete app.platformIo
-    app.white = new TextureData()
-    defer delete app.white
+    app.atlas = new FontAtlas()
+    defer delete app.atlas
+    app.atlas.addFontDefault()
     app.shared = new DrawListSharedData()
     defer delete app.shared
+    app.fonts = new FontContext(app.atlas, app.shared)
+    defer delete app.fonts
     app.list = new DrawList(app.shared)
     defer delete app.list
     app.data = new DrawData()

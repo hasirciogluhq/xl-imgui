@@ -1,0 +1,662 @@
+// ImFontAtlasBuilder of imgui_draw.cpp, the part that manages it: building, font loaders, special glyphs, baked sizes,
+// draw lists and the textures (add, repack, grow, compact).
+
+from "std" import assert, Vec
+from "std/mem" import allocate, free
+from "../core/types" import Vec2, roundF, sqrtF, minI, maxI, clampI, isPowerOfTwo, upperPowerOfTwo
+from "../core/text" import Wchar, CODEPOINT_INVALID
+from "../core/hash" import ID
+from "list" import DrawList, DrawListSharedData
+from "texture" import TextureData, TextureRect, TextureRef, TextureStatus, sameTexture
+from "font_config" import FontConfig, FontGlyph, FontAtlasRectId, newFontGlyph, FONT_ATLAS_RECT_ID_INVALID,
+    FONT_ATLAS_NO_POWER_OF_TWO_HEIGHT, FONT_LOCK_BAKED_SIZES
+from "font_internal" import FontAtlasBuilder, FontAtlasRectEntry, FontLoader
+from "font_atlas" import FontAtlas
+from "font" import Font, FontBaked, fontAtlasBakedAddFontGlyph, TAB_SIZE
+from "font_atlas_pack" import fontAtlasPackInit, fontAtlasPackAddRect, fontAtlasPackGetRect, fontAtlasPackDiscardRect,
+    fontAtlasTextureBlockCopy, fontAtlasTextureBlockQueueUpload
+from "font_atlas_texdata" import fontAtlasBuildUpdateTexData
+from "font_truetype" import fontAtlasGetFontLoaderForStbTruetype
+from "font_text" import textInitClassifiers
+
+/// ImFontAtlasBuildMain: makes the builder and, without a font, adds the default one. With a renderer that takes
+/// texture updates it is only needed when no font was added.
+export fn fontAtlasBuildMain(atlas: *FontAtlas) {
+    assert!(!atlas.locked, "Cannot modify a locked ImFontAtlas!")
+    if atlas.texData != nil && atlas.texData.format != atlas.texDesiredFormat { fontAtlasBuildClear(atlas) }
+
+    if atlas.builder == nil { fontAtlasBuildInit(atlas) }
+
+    if atlas.sources.length() == 0 { atlas.addFontDefault() }
+
+    // A renderer without texture support needs every glyph now.
+    if !atlas.rendererHasTextures { fontAtlasBuildLegacyPreloadAllGlyphRanges(atlas) }
+    atlas.texIsBuilt = true
+}
+
+/// ImFontAtlasBuildSetupFontLoader: the loader of every source without one of its own.
+export fn fontAtlasBuildSetupFontLoader(atlas: *FontAtlas, fontLoader: *FontLoader) {
+    if atlas.fontLoader == fontLoader { return }
+    assert!(!atlas.locked, "Cannot modify a locked ImFontAtlas!")
+
+    for i in 0..atlas.fonts.length() { fontAtlasFontDestroyOutput(atlas, *atlas.fonts.get(i)) }
+    if atlas.builder != nil && atlas.fontLoader != nil && atlas.fontLoader.loaderShutdown != nil {
+        local shutdown = atlas.fontLoader.loaderShutdown
+        shutdown(atlas)
+    }
+
+    atlas.fontLoader = fontLoader
+    atlas.fontLoaderName = fontLoader != nil ? fontLoader.name : "NULL"
+    assert!(atlas.fontLoaderData == nil)
+
+    if atlas.builder != nil && atlas.fontLoader != nil && atlas.fontLoader.loaderInit != nil {
+        local init = atlas.fontLoader.loaderInit
+        init(atlas)
+    }
+    for i in 0..atlas.fonts.length() { fontAtlasFontInitOutput(atlas, *atlas.fonts.get(i)) }
+    for i in 0..atlas.fonts.length() {
+        local font: *Font = *atlas.fonts.get(i)
+        for j in 0..font.sources.length() { fontAtlasFontSourceAddToFont(atlas, font, *font.sources.get(j)) }
+    }
+}
+
+/// ImFontAtlasBuildLegacyPreloadAllGlyphRanges. It may make several textures.
+export fn fontAtlasBuildLegacyPreloadAllGlyphRanges(atlas: *FontAtlas) {
+    atlas.builder.preloadedAllGlyphsRanges = true
+    for i in 0..atlas.fonts.length() {
+        local font: *Font = *atlas.fonts.get(i)
+        local baked = font.getFontBaked(font.legacySize)
+        if font.fallbackChar != 0 { baked.findGlyph(font.fallbackChar) }
+        if font.ellipsisChar != 0 { baked.findGlyph(font.ellipsisChar) }
+        for j in 0..font.sources.length() {
+            local src: *FontConfig = *font.sources.get(j)
+            local ranges = src.glyphRanges != nil ? src.glyphRanges : atlas.getGlyphRangesDefault()
+            local n: usize = 0
+            while ranges[n] != 0 {
+                local c = ranges[n] as u32
+                while c <= ranges[n + 1] as u32 {
+                    baked.findGlyph(c as Wchar)
+                    c += 1
+                }
+                n += 2
+            }
+        }
+    }
+}
+
+/// ImFontAtlasBuildUpdatePointers: the sources of each font, again.
+export fn fontAtlasBuildUpdatePointers(atlas: *FontAtlas) {
+    for i in 0..atlas.fonts.length() {
+        local font: *Font = *atlas.fonts.get(i)
+        font.sources.clear()
+    }
+    for i in 0..atlas.sources.length() {
+        local src = atlas.sources.get(i)
+        local font = src.dstFont
+        font.sources.push(src)
+    }
+}
+
+/// ImFontAtlasBuildNotifySetFont: `newFont` takes the place of `oldFont`, which may be the same.
+export fn fontAtlasBuildNotifySetFont(atlas: *FontAtlas, oldFont: *Font, newFont: *Font) {
+    for i in 0..atlas.drawListSharedDatas.length() {
+        local shared: *DrawListSharedData = *atlas.drawListSharedDatas.get(i)
+        if shared.font == oldFont { shared.font = newFont }
+    }
+}
+
+// Was tempted to load sources late, but it would not save much and invalid data would be noticed late.
+export fn fontAtlasFontInitOutput(atlas: *FontAtlas, font: *Font) -> bool {
+    local ret = true
+    for i in 0..font.sources.length() {
+        if !fontAtlasFontSourceInit(atlas, *font.sources.get(i)) { ret = false }
+    }
+    assert!(ret)   // the same result as at `addFont`
+    return ret
+}
+
+/// ImFontAtlasFontDestroyOutput: keeps the sources and their data.
+export fn fontAtlasFontDestroyOutput(atlas: *FontAtlas, font: *Font) {
+    font.clearOutputData()
+    for i in 0..font.sources.length() {
+        local src: *FontConfig = *font.sources.get(i)
+        local loader = src.fontLoader != nil ? src.fontLoader : atlas.fontLoader
+        if loader != nil && loader.fontSrcDestroy != nil {
+            local destroy = loader.fontSrcDestroy
+            destroy(atlas, src)
+        }
+    }
+}
+
+export fn fontAtlasFontRebuildOutput(atlas: *FontAtlas, font: *Font) {
+    fontAtlasFontDestroyOutput(atlas, font)
+    fontAtlasFontInitOutput(atlas, font)
+}
+
+export fn fontAtlasFontSourceInit(atlas: *FontAtlas, src: *FontConfig) -> bool {
+    local loader = src.fontLoader != nil ? src.fontLoader : atlas.fontLoader
+    if loader.fontSrcInit != nil {
+        local init = loader.fontSrcInit
+        if !init(atlas, src) { return false }
+    }
+    return true
+}
+
+export fn fontAtlasFontSourceAddToFont(atlas: *FontAtlas, font: *Font, src: *FontConfig) {
+    if !src.mergeMode {
+        font.clearOutputData()
+        font.ownerAtlas = atlas
+        assert!(*font.sources.get(0) == src)
+    }
+    atlas.texIsBuilt = false        // for old renderers
+    fontAtlasBuildSetupFontSpecialGlyphs(atlas, font, src)
+}
+
+export fn fontAtlasFontDestroySourceData(atlas: *FontAtlas, src: *FontConfig) {
+    // By default `addFontFromMemoryTtf` took the data.
+    if src.fontDataOwnedByAtlas && src.fontData != nil { free(src.fontData as *void) }
+    src.fontData = nil
+    if src.glyphExcludeRanges != nil { free(src.glyphExcludeRanges as *void) }
+    src.glyphExcludeRanges = nil
+}
+
+/// ImFontAtlasBuildSetupFontBakedEllipsis: makes "..." out of "." when the font has none. Nil without a dot.
+export fn fontAtlasBuildSetupFontBakedEllipsis(atlas: *FontAtlas, baked: *FontBaked) -> *FontGlyph {
+    local font = baked.ownerFont
+    assert!(font.ellipsisChar != 0)
+
+    local dotGlyph = baked.findGlyphNoFallback(b'.' as Wchar)
+    if dotGlyph == nil { dotGlyph = baked.findGlyphNoFallback(0xFF0E) }
+    if dotGlyph == nil { return nil }
+    local dotId = dotGlyph.packId   // the glyph and the rectangle may move
+    local dotR = fontAtlasPackGetRect(atlas, dotId)
+    local dotSpacing: i32 = 1
+    local dotStep = (dotGlyph.x1 - dotGlyph.x0) + dotSpacing as f32
+    local dotAdvanceX = dotGlyph.advanceX
+    local dotX0 = dotGlyph.x0
+    local dotY0 = dotGlyph.y0
+    local dotY1 = dotGlyph.y1
+
+    local packId = fontAtlasPackAddRect(atlas, dotR.w as i32 * 3 + dotSpacing * 2, dotR.h as i32, nil)
+    local r = *fontAtlasPackGetRect(atlas, packId)
+
+    local glyphIn = newFontGlyph()
+    glyphIn.codepoint = font.ellipsisChar as u32
+    local width = dotX0 + dotStep * 3.0 - dotSpacing as f32
+    glyphIn.advanceX = dotAdvanceX >= width ? dotAdvanceX : width
+    glyphIn.x0 = dotX0
+    glyphIn.y0 = dotY0
+    glyphIn.x1 = dotX0 + dotStep * 3.0 - dotSpacing as f32
+    glyphIn.y1 = dotY1
+    glyphIn.visible = true
+    glyphIn.packId = packId
+    local glyph = fontAtlasBakedAddFontGlyph(atlas, baked, nil, &glyphIn)
+
+    // Copy the dot three times and queue the update. The dot was post-processed already.
+    local dot = *fontAtlasPackGetRect(atlas, dotId)
+    local tex = atlas.texData
+    for n in 0..3 {
+        fontAtlasTextureBlockCopy(tex, dot.x as i32, dot.y as i32, tex, r.x as i32 + (dot.w as i32 + dotSpacing) * n,
+            r.y as i32, dot.w as i32, dot.h as i32)
+    }
+    fontAtlasTextureBlockQueueUpload(atlas, tex, r.x as i32, r.y as i32, r.w as i32, r.h as i32)
+
+    return glyph
+}
+
+/// ImFontAtlasBuildSetupFontBakedFallback: loads the fallback glyph and keeps its index.
+export fn fontAtlasBuildSetupFontBakedFallback(baked: *FontBaked) {
+    assert!(baked.fallbackGlyphIndex == -1)
+    assert!(baked.fallbackAdvanceX == 0.0)
+    local font = baked.ownerFont
+    local fallbackGlyph: *FontGlyph = nil
+    if font.fallbackChar != 0 { fallbackGlyph = baked.findGlyphNoFallback(font.fallbackChar) }
+    if fallbackGlyph == nil {
+        local spaceGlyph = baked.findGlyphNoFallback(b' ' as Wchar)
+        local glyph = newFontGlyph()
+        glyph.codepoint = 0
+        glyph.advanceX = spaceGlyph != nil ? spaceGlyph.advanceX : roundF(baked.size * 0.40)
+        fallbackGlyph = fontAtlasBakedAddFontGlyph(font.ownerAtlas, baked, nil, &glyph)
+    }
+    // The index stays good when the glyphs grow.
+    baked.fallbackGlyphIndex = ((fallbackGlyph as usize - baked.glyphs.get(0) as usize) / sizeOf(FontGlyph)) as i32
+    baked.fallbackAdvanceX = fallbackGlyph.advanceX
+}
+
+fn fontAtlasBuildSetupFontBakedBlanks(atlas: *FontAtlas, baked: *FontBaked) {
+    // The space is never drawn.
+    local spaceGlyph = baked.findGlyphNoFallback(b' ' as Wchar)
+    if spaceGlyph != nil { spaceGlyph.visible = false }
+
+    local haveSpace = spaceGlyph != nil
+    local spaceAdvanceX: f32 = haveSpace ? spaceGlyph.advanceX : 0.0
+    if baked.findGlyphNoFallback(b'\t' as Wchar) == nil && haveSpace {
+        local tabGlyph = newFontGlyph()
+        tabGlyph.codepoint = b'\t' as u32
+        tabGlyph.advanceX = spaceAdvanceX * TAB_SIZE
+        fontAtlasBakedAddFontGlyph(atlas, baked, nil, &tabGlyph)
+    }
+}
+
+/// ImFontAtlasBuildSetupFontSpecialGlyphs: picks the fallback and the ellipsis. Called again for each merged source.
+export fn fontAtlasBuildSetupFontSpecialGlyphs(atlas: *FontAtlas, font: *Font, src: *FontConfig) {
+    // The fallback glyph itself is loaded with each baked.
+    if font.fallbackChar == 0 {
+        local fallbackChars: [Wchar; 4] = [font.fallbackChar, CODEPOINT_INVALID as Wchar, b'?' as Wchar,
+            b' ' as Wchar]
+        for i in 0..4 {
+            local candidate = fallbackChars[i]
+            if candidate != 0 && font.isGlyphInFont(candidate) {
+                font.fallbackChar = candidate
+                break
+            }
+        }
+    }
+
+    // U+2026 is preferred; some old fonts have it at U+0085.
+    if font.ellipsisChar == 0 {
+        local ellipsisChars: [Wchar; 3] = [src.ellipsisChar, 0x2026, 0x0085]
+        for i in 0..3 {
+            local candidate = ellipsisChars[i]
+            if candidate != 0 && font.isGlyphInFont(candidate) {
+                font.ellipsisChar = candidate
+                break
+            }
+        }
+    }
+    if font.ellipsisChar == 0 {
+        font.ellipsisChar = 0x0085
+        font.ellipsisAutoBake = true
+    }
+}
+
+export fn fontAtlasBakedDiscardFontGlyph(atlas: *FontAtlas, font: *Font, baked: *FontBaked, glyph: *FontGlyph) {
+    if glyph.packId != FONT_ATLAS_RECT_ID_INVALID {
+        fontAtlasPackDiscardRect(atlas, glyph.packId)
+        glyph.packId = FONT_ATLAS_RECT_ID_INVALID
+    }
+    local c = glyph.codepoint as Wchar
+    assert!(font.fallbackChar != c && font.ellipsisChar != c)   // not supported
+    *baked.indexLookup.get(c as usize) = 0xFFFF
+    *baked.indexAdvanceX.get(c as usize) = baked.fallbackAdvanceX
+}
+
+export fn fontAtlasBakedAdd(atlas: *FontAtlas, font: *Font, fontSize: f32, fontRasterizerDensity: f32,
+    bakedId: ID) -> *FontBaked {
+    local baked = new FontBaked()
+    atlas.builder.bakedPool.push(baked)
+    baked.size = fontSize
+    baked.rasterizerDensity = fontRasterizerDensity
+    baked.bakedId = bakedId
+    baked.ownerFont = font
+    baked.lastUsedFrame = atlas.builder.frameCount
+
+    local loaderDataSize: usize = 0
+    for i in 0..font.sources.length() {
+        local src: *FontConfig = *font.sources.get(i)
+        local loader = src.fontLoader != nil ? src.fontLoader : atlas.fontLoader
+        loaderDataSize += loader.fontBakedSrcLoaderDataSize
+    }
+    baked.fontLoaderDatas = loaderDataSize > 0 ? allocate(loaderDataSize, 16) : nil
+    local loaderData = baked.fontLoaderDatas as usize
+    for i in 0..font.sources.length() {
+        local src: *FontConfig = *font.sources.get(i)
+        local loader = src.fontLoader != nil ? src.fontLoader : atlas.fontLoader
+        if loader.fontBakedInit != nil {
+            local init = loader.fontBakedInit
+            init(atlas, src, baked, loaderData as *void)
+        }
+        loaderData += loader.fontBakedSrcLoaderDataSize
+    }
+
+    fontAtlasBuildSetupFontBakedBlanks(atlas, baked)
+    return baked
+}
+
+/// ImFontAtlasBakedGetClosestMatch: the closest size of a font, first with the same density.
+export fn fontAtlasBakedGetClosestMatch(atlas: *FontAtlas, font: *Font, fontSize: f32,
+    fontRasterizerDensity: f32) -> *FontBaked {
+    local builder = atlas.builder
+    for stepN in 0..2 {
+        local closestLarger: *FontBaked = nil
+        local closestSmaller: *FontBaked = nil
+        for i in 0..builder.bakedPool.length() {
+            local baked: *FontBaked = *builder.bakedPool.get(i)
+            if baked.ownerFont != font || baked.wantDestroy { continue }
+            if stepN == 0 && baked.rasterizerDensity != fontRasterizerDensity { continue }
+            if baked.size > fontSize && (closestLarger == nil || baked.size < closestLarger.size) {
+                closestLarger = baked
+            }
+            if baked.size < fontSize && (closestSmaller == nil || baked.size > closestSmaller.size) {
+                closestSmaller = baked
+            }
+        }
+        if closestLarger != nil {
+            if closestSmaller == nil
+                || (closestLarger.size >= fontSize * 2.0 && closestSmaller.size > fontSize * 0.5) {
+                return closestLarger
+            }
+        }
+        if closestSmaller != nil { return closestSmaller }
+    }
+    return nil
+}
+
+export fn fontAtlasBakedDiscard(atlas: *FontAtlas, font: *Font, baked: *FontBaked) {
+    local builder = atlas.builder
+
+    for i in 0..baked.glyphs.length() {
+        local packId = baked.glyphs.get(i).packId
+        if packId != FONT_ATLAS_RECT_ID_INVALID { fontAtlasPackDiscardRect(atlas, packId) }
+    }
+
+    local loaderData = baked.fontLoaderDatas as usize
+    for i in 0..font.sources.length() {
+        local src: *FontConfig = *font.sources.get(i)
+        local loader = src.fontLoader != nil ? src.fontLoader : atlas.fontLoader
+        if loader.fontBakedDestroy != nil {
+            local destroy = loader.fontBakedDestroy
+            destroy(atlas, src, baked, loaderData as *void)
+        }
+        loaderData += loader.fontBakedSrcLoaderDataSize
+    }
+    if baked.fontLoaderDatas != nil {
+        free(baked.fontLoaderDatas)
+        baked.fontLoaderDatas = nil
+    }
+    builder.bakedMap.setVoidPtr(baked.bakedId, nil)
+    builder.bakedDiscardedCount += 1
+    baked.clearOutputData()
+    baked.wantDestroy = true
+    font.lastBaked = nil
+}
+
+/// ImFontAtlasFontDiscardBakes: the bakes of `font` not used for `unusedFrames` frames; 0 discards all.
+export fn fontAtlasFontDiscardBakes(atlas: *FontAtlas, font: *Font, unusedFrames: i32) {
+    local builder = atlas.builder
+    if builder == nil { return }     // a font is deleted after the builder
+    for i in 0..builder.bakedPool.length() {
+        local baked: *FontBaked = *builder.bakedPool.get(i)
+        if baked.lastUsedFrame + unusedFrames > builder.frameCount { continue }
+        if baked.ownerFont != font || baked.wantDestroy { continue }
+        fontAtlasBakedDiscard(atlas, font, baked)
+    }
+}
+
+/// ImFontAtlasBuildDiscardBakes: as `fontAtlasFontDiscardBakes`, for every font that is not locked.
+export fn fontAtlasBuildDiscardBakes(atlas: *FontAtlas, unusedFrames: i32) {
+    local builder = atlas.builder
+    for i in 0..builder.bakedPool.length() {
+        local baked: *FontBaked = *builder.bakedPool.get(i)
+        if baked.lastUsedFrame + unusedFrames > builder.frameCount { continue }
+        if baked.wantDestroy || (baked.ownerFont.flags & FONT_LOCK_BAKED_SIZES) != 0 { continue }
+        fontAtlasBakedDiscard(atlas, baked.ownerFont, baked)
+    }
+}
+
+/// ImFontAtlasAddDrawListSharedData: the lists of `data` follow the textures of the atlas from now on.
+export fn fontAtlasAddDrawListSharedData(atlas: *FontAtlas, data: *DrawListSharedData) {
+    for i in 0..atlas.drawListSharedDatas.length() { assert!(*atlas.drawListSharedDatas.get(i) != data) }
+    atlas.drawListSharedDatas.push(data)
+}
+
+export fn fontAtlasRemoveDrawListSharedData(atlas: *FontAtlas, data: *DrawListSharedData) {
+    for i in 0..atlas.drawListSharedDatas.length() {
+        if *atlas.drawListSharedDatas.get(i) == data {
+            atlas.drawListSharedDatas.remove(i)
+            return
+        }
+    }
+    assert!(false, "not a draw list shared data of this atlas")
+}
+
+/// ImFontAtlasUpdateDrawListsTextures: the lists that draw with `oldTex` take `newTex`.
+export fn fontAtlasUpdateDrawListsTextures(atlas: *FontAtlas, oldTex: TextureRef, newTex: TextureRef) {
+    for i in 0..atlas.drawListSharedDatas.length() {
+        local shared: *DrawListSharedData = *atlas.drawListSharedDatas.get(i)
+        for j in 0..shared.drawLists.length() {
+            local drawList: *DrawList = *shared.drawLists.get(j)
+            if drawList.cmdBuffer.length() > 0 && sameTexture(drawList.headerTexRef, oldTex) {
+                drawList.setTexture(newTex)
+            }
+
+            for k in 0..drawList.textureStack.length() {
+                local stacked = drawList.textureStack.get(k)
+                if sameTexture(*stacked, oldTex) { *stacked = newTex }
+            }
+        }
+    }
+}
+
+/// ImFontAtlasUpdateDrawListsSharedData: the texture coordinates of the atlas.
+export fn fontAtlasUpdateDrawListsSharedData(atlas: *FontAtlas) {
+    for i in 0..atlas.drawListSharedDatas.length() {
+        local shared: *DrawListSharedData = *atlas.drawListSharedDatas.get(i)
+        if shared.fontAtlas == atlas {
+            shared.texUvWhitePixel = atlas.texUvWhitePixel
+            shared.texUvLines = &atlas.builder.texUvLines[0]
+            shared.texUvCorners = &atlas.builder.texUvCorners[0]
+        }
+    }
+}
+
+fn fontAtlasBuildSetTexture(atlas: *FontAtlas, tex: *TextureData) {
+    local oldTexRef = atlas.texRef
+    atlas.texData = tex
+    atlas.texUvScale = Vec2 { x: 1.0 / tex.width as f32, y: 1.0 / tex.height as f32 }
+    atlas.texRef.texData = tex     // the id is not copied: a reference has one of the two
+    fontAtlasUpdateDrawListsTextures(atlas, oldTexRef, atlas.texRef)
+}
+
+/// ImFontAtlasTextureAdd: a new texture, which takes the place of the current one.
+export fn fontAtlasTextureAdd(atlas: *FontAtlas, w: i32, h: i32) -> *TextureData {
+    local oldTex = atlas.texData
+
+    // The old texture is not used again: coordinates into it may be in use.
+    local newTex = new TextureData()
+    newTex.uniqueId = atlas.texNextUniqueId
+    atlas.texNextUniqueId += 1
+    atlas.texList.push(newTex)
+    if oldTex != nil {
+        oldTex.wantDestroyNextFrame = true
+        assert!(oldTex.status == TextureStatus.OK || oldTex.status == TextureStatus.WantCreate
+            || oldTex.status == TextureStatus.WantUpdates)
+    }
+
+    newTex.create(atlas.texDesiredFormat, w, h)
+    atlas.texIsBuilt = false
+
+    fontAtlasBuildSetTexture(atlas, newTex)
+
+    return newTex
+}
+
+/// ImFontAtlasTextureRepack: packs the rectangles that are still used into a new texture of `w` by `h`.
+export fn fontAtlasTextureRepack(atlas: *FontAtlas, w: i32, h: i32) {
+    local builder = atlas.builder
+    builder.lockDisableResize = true
+
+    local oldTex = atlas.texData
+    local newTex = fontAtlasTextureAdd(atlas, w, h)
+    newTex.useColors = oldTex.useColors
+
+    fontAtlasPackInit(atlas)
+    local oldIndex = builder.rectsIndex.clone()
+    local oldRects = builder.rects.clone()
+    builder.rects.clear()
+
+    for i in 0..builder.rectsIndex.length() {
+        local indexEntry = builder.rectsIndex.get(i)
+        if !indexEntry.isUsed { continue }
+        local oldR = *oldRects.get(indexEntry.targetIndex as usize)
+        if oldR.w == 0 && oldR.h == 0 { continue }
+        local newId = fontAtlasPackAddRect(atlas, oldR.w as i32, oldR.h as i32, indexEntry)
+        if newId == FONT_ATLAS_RECT_ID_INVALID {
+            // Undo, grow and pack again.
+            newTex.wantDestroyNextFrame = true
+            builder.rects = oldRects.clone()
+            builder.rectsIndex = oldIndex.clone()
+            fontAtlasBuildSetTexture(atlas, oldTex)
+            fontAtlasTextureGrow(atlas, w, h)
+            return
+        }
+        local newR = fontAtlasPackGetRect(atlas, newId)
+        fontAtlasTextureBlockCopy(oldTex, oldR.x as i32, oldR.y as i32, newTex, newR.x as i32, newR.y as i32,
+            newR.w as i32, newR.h as i32)
+    }
+    assert!(oldRects.length() as i32 == builder.rects.length() as i32 + builder.rectsDiscardedCount)
+    builder.rectsDiscardedCount = 0
+    builder.rectsDiscardedSurface = 0
+
+    // Texture coordinates of the glyphs.
+    for i in 0..builder.bakedPool.length() {
+        local baked: *FontBaked = *builder.bakedPool.get(i)
+        for j in 0..baked.glyphs.length() {
+            local glyph = baked.glyphs.get(j)
+            if glyph.packId != FONT_ATLAS_RECT_ID_INVALID {
+                local r = fontAtlasPackGetRect(atlas, glyph.packId)
+                glyph.u0 = r.x as f32 * atlas.texUvScale.x
+                glyph.v0 = r.y as f32 * atlas.texUvScale.y
+                glyph.u1 = (r.x as i32 + r.w as i32) as f32 * atlas.texUvScale.x
+                glyph.v1 = (r.y as i32 + r.h as i32) as f32 * atlas.texUvScale.y
+            }
+        }
+    }
+
+    // And the other cached ones.
+    fontAtlasBuildUpdateTexData(atlas)
+
+    builder.lockDisableResize = false
+    fontAtlasUpdateDrawListsSharedData(atlas)
+}
+
+/// ImFontAtlasTextureGrow: doubles the height or the width, keeping the texture about square.
+export fn fontAtlasTextureGrow(atlas: *FontAtlas, oldTexW: i32 = -1, oldTexH: i32 = -1) {
+    local builder = atlas.builder
+    if oldTexW == -1 { oldTexW = atlas.texData.width }
+    if oldTexH == -1 { oldTexH = atlas.texData.height }
+
+    assert!(isPowerOfTwo(oldTexW) && isPowerOfTwo(oldTexH))
+    assert!(isPowerOfTwo(atlas.texMinWidth) && isPowerOfTwo(atlas.texMaxWidth) && isPowerOfTwo(atlas.texMinHeight)
+        && isPowerOfTwo(atlas.texMaxHeight))
+
+    // The height first, as the width takes more packing nodes.
+    local newTexW = oldTexH <= oldTexW ? oldTexW : oldTexW * 2
+    local newTexH = oldTexH <= oldTexW ? oldTexH * 2 : oldTexH
+
+    // At least the largest rectangle.
+    local packPadding = atlas.texGlyphPadding
+    newTexW = maxI(newTexW, upperPowerOfTwo(builder.maxRectSizeX + packPadding))
+    newTexH = maxI(newTexH, upperPowerOfTwo(builder.maxRectSizeY + packPadding))
+    newTexW = clampI(newTexW, atlas.texMinWidth, atlas.texMaxWidth)
+    newTexH = clampI(newTexH, atlas.texMinHeight, atlas.texMaxHeight)
+    if newTexW == oldTexW && newTexH == oldTexH { return }
+
+    fontAtlasTextureRepack(atlas, newTexW, newTexH)
+}
+
+export fn fontAtlasTextureMakeSpace(atlas: *FontAtlas) {
+    local builder = atlas.builder
+    fontAtlasBuildDiscardBakes(atlas, 2)
+
+    // Repack without growing when much was discarded.
+    if (builder.rectsDiscardedSurface as f32) < builder.rectsPackedSurface as f32 * 0.20 {
+        fontAtlasTextureGrow(atlas)
+    } else {
+        fontAtlasTextureRepack(atlas, atlas.texData.width, atlas.texData.height)
+    }
+}
+
+/// ImFontAtlasTextureGetSizeEstimate: (width, height) for what is packed.
+export fn fontAtlasTextureGetSizeEstimate(atlas: *FontAtlas) -> (i32, i32) {
+    local minW = upperPowerOfTwo(atlas.texMinWidth)
+    local minH = upperPowerOfTwo(atlas.texMinHeight)
+    if atlas.builder == nil || atlas.texData == nil || atlas.texData.status == TextureStatus.WantDestroy {
+        return (minW, minH)
+    }
+
+    local builder = atlas.builder
+    minW = maxI(upperPowerOfTwo(builder.maxRectSizeX), minW)
+    minH = maxI(upperPowerOfTwo(builder.maxRectSizeY), minH)
+    local surfaceApprox = builder.rectsPackedSurface - builder.rectsDiscardedSurface   // after a repack
+    local surfaceSqrt = sqrtF(surfaceApprox as f32) as i32
+
+    local newTexW: i32 = 0
+    local newTexH: i32 = 0
+    if minW >= minH {
+        newTexW = maxI(minW, upperPowerOfTwo(surfaceSqrt))
+        newTexH = maxI(minH, (surfaceApprox + newTexW - 1) / newTexW)
+        if (atlas.flags & FONT_ATLAS_NO_POWER_OF_TWO_HEIGHT) == 0 { newTexH = upperPowerOfTwo(newTexH) }
+    } else {
+        newTexH = maxI(minH, upperPowerOfTwo(surfaceSqrt))
+        if (atlas.flags & FONT_ATLAS_NO_POWER_OF_TWO_HEIGHT) == 0 { newTexH = upperPowerOfTwo(newTexH) }
+        newTexW = maxI(minW, (surfaceApprox + newTexH - 1) / newTexH)
+    }
+
+    assert!(isPowerOfTwo(newTexW) && isPowerOfTwo(newTexH))
+    return (newTexW, newTexH)
+}
+
+/// ImFontAtlasBuildClear: drops everything that was built. The custom rectangles are gone.
+export fn fontAtlasBuildClear(atlas: *FontAtlas) {
+    local (w, h) = fontAtlasTextureGetSizeEstimate(atlas)
+    fontAtlasBuildDestroy(atlas)
+    fontAtlasTextureAdd(atlas, w, h)
+    fontAtlasBuildInit(atlas)
+    for i in 0..atlas.sources.length() { fontAtlasFontSourceInit(atlas, atlas.sources.get(i)) }
+    for i in 0..atlas.fonts.length() {
+        local font: *Font = *atlas.fonts.get(i)
+        for j in 0..font.sources.length() { fontAtlasFontSourceAddToFont(atlas, font, *font.sources.get(j)) }
+    }
+}
+
+/// ImFontAtlasTextureCompact: drops unused bakes and packs into the smallest texture.
+export fn fontAtlasTextureCompact(atlas: *FontAtlas) {
+    local builder = atlas.builder
+    fontAtlasBuildDiscardBakes(atlas, 1)
+
+    local oldTex = atlas.texData
+    local oldW = oldTex.width
+    local oldH = oldTex.height
+    local (newW, newH) = fontAtlasTextureGetSizeEstimate(atlas)
+    if builder.rectsDiscardedCount == 0 && newW == oldW && newH == oldH { return }
+
+    fontAtlasTextureRepack(atlas, newW, newH)
+}
+
+/// ImFontAtlasBuildInit: starts packing into an empty texture.
+export fn fontAtlasBuildInit(atlas: *FontAtlas) {
+    if atlas.fontLoader == nil { atlas.setFontLoader(fontAtlasGetFontLoaderForStbTruetype()) }
+
+    if atlas.texData == nil || atlas.texData.pixels.length() == 0 {
+        fontAtlasTextureAdd(atlas, upperPowerOfTwo(atlas.texMinWidth), upperPowerOfTwo(atlas.texMinHeight))
+    }
+
+    atlas.builder = new FontAtlasBuilder()
+    if atlas.fontLoader.loaderInit != nil {
+        local init = atlas.fontLoader.loaderInit
+        init(atlas)
+    }
+
+    fontAtlasPackInit(atlas)
+
+    fontAtlasBuildUpdateTexData(atlas)
+
+    fontAtlasBuildUpdatePointers(atlas)
+
+    fontAtlasUpdateDrawListsSharedData(atlas)
+
+    textInitClassifiers()
+}
+
+/// ImFontAtlasBuildDestroy: the builder and every glyph. The fonts stay.
+export fn fontAtlasBuildDestroy(atlas: *FontAtlas) {
+    for i in 0..atlas.fonts.length() { fontAtlasFontDestroyOutput(atlas, *atlas.fonts.get(i)) }
+    if atlas.builder != nil && atlas.fontLoader != nil && atlas.fontLoader.loaderShutdown != nil {
+        local shutdown = atlas.fontLoader.loaderShutdown
+        shutdown(atlas)
+        assert!(atlas.fontLoaderData == nil)
+    }
+    if atlas.builder != nil { delete atlas.builder }
+    atlas.builder = nil
+}

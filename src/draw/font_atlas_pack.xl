@@ -1,0 +1,329 @@
+// ImFontAtlas of imgui_draw.cpp, the part that touches pixels and rectangles: the new frame, the texture blocks and the
+// packing with stb_rect_pack.
+
+from "std" import assert, Vec
+from "std/mem" import memcpy
+from "../core/types" import COL32_WHITE, COL32_BLACK_TRANS, maxI
+from "../stb/rectpack" import Rect, Node, initTarget, packRects
+from "texture" import TextureData, TextureRect, TextureFormat, TextureStatus, TEXTURE_ID_INVALID,
+    textureDataGetFormatBytesPerPixel, textureDataUpdateNewFrame, textureDataQueueUpload
+from "font_config" import FontConfig, FontAtlasRectId, FONT_ATLAS_RECT_ID_INVALID
+from "font_internal" import FontAtlasRectEntry, FontAtlasPostProcessData, fontAtlasRectIdGetIndex,
+    fontAtlasRectIdGetGeneration, fontAtlasRectIdMake, RECT_ID_GENERATION_MAX
+from "font_atlas" import FontAtlas
+from "font" import Font, FontBaked
+from "font_atlas_build" import fontAtlasBuildMain, fontAtlasBuildInit, fontAtlasTextureMakeSpace
+
+/// ImFontAtlasUpdateNewFrame: once a frame, before anything draws. `frameCount` must grow; old sizes are collected by
+/// their age.
+export fn fontAtlasUpdateNewFrame(atlas: *FontAtlas, frameCount: i32, rendererHasTextures: bool) {
+    assert!(atlas.builder == nil || atlas.builder.frameCount < frameCount, "the frame was started twice")
+    atlas.rendererHasTextures = rendererHasTextures
+
+    // The textures first, and drop the old ones.
+    local texN: usize = 0
+    while texN < atlas.texList.length() {
+        local tex: *TextureData = *atlas.texList.get(texN)
+        if tex.status == TextureStatus.WantCreate && atlas.rendererHasTextures {
+            assert!(tex.texId == TEXTURE_ID_INVALID && tex.backendUserData == nil,
+                "Backend set texture's TexID/BackendUserData but did not update Status to OK.")
+        }
+
+        if textureDataUpdateNewFrame(tex) {
+            assert!(atlas.texData != tex)
+            delete tex
+            atlas.texList.remove(texN)
+        } else {
+            texN += 1
+        }
+    }
+
+    if atlas.rendererHasTextures {
+        atlas.texIsBuilt = true
+        if atlas.builder == nil { fontAtlasBuildMain(atlas) }       // no font was added
+    }
+    if !atlas.rendererHasTextures {
+        assert!(atlas.texIsBuilt, "The renderer does not take texture updates and the font atlas is not built!")
+    }
+    if atlas.texIsBuilt && atlas.builder.preloadedAllGlyphsRanges {
+        assert!(!atlas.rendererHasTextures, "The atlas was built before the renderer said it takes texture updates!")
+    }
+
+    // A pointer to a baked never crosses a frame, so its cache is dropped.
+    local builder = atlas.builder
+    builder.frameCount = frameCount
+    for i in 0..atlas.fonts.length() {
+        local font: *Font = *atlas.fonts.get(i)
+        font.lastBaked = nil
+    }
+
+    // Collect the discarded bakes, keeping the order of the others.
+    if builder.bakedDiscardedCount > 0 {
+        local dst: usize = 0
+        local count = builder.bakedPool.length()
+        for src in 0..count {
+            local baked: *FontBaked = *builder.bakedPool.get(src)
+            if baked.wantDestroy {
+                delete baked
+                continue
+            }
+            *builder.bakedPool.get(dst) = baked
+            dst += 1
+        }
+        assert!(dst as i32 + builder.bakedDiscardedCount == count as i32)
+        builder.bakedPool.truncate(dst)
+        builder.bakedDiscardedCount = 0
+    }
+}
+
+/// ImFontAtlasTextureBlockConvert: copies `w` by `h` pixels, converting between the two formats.
+export fn fontAtlasTextureBlockConvert(srcPixels: *u8, srcFmt: TextureFormat, srcPitch: i32, dstPixels: *u8,
+    dstFmt: TextureFormat, dstPitch: i32, w: i32, h: i32) {
+    assert!(srcPixels != nil && dstPixels != nil)
+    local src = srcPixels as usize
+    local dst = dstPixels as usize
+    for ny in 0..h {
+        if srcFmt == dstFmt {
+            local lineSize = w * textureDataGetFormatBytesPerPixel(srcFmt)
+            memcpy(dst as *void, src as *void, lineSize as usize)
+        } else if srcFmt == TextureFormat.Alpha8 && dstFmt == TextureFormat.RGBA32 {
+            local srcP = src as *u8
+            local dstP = dst as *u32
+            for nx in 0..w { dstP[nx] = (srcP[nx] as u32 << 24) | 0x00FFFFFF }
+        } else {
+            local srcP = src as *u32
+            local dstP = dst as *u8
+            for nx in 0..w { dstP[nx] = (srcP[nx] >> 24) as u8 }
+        }
+        src += srcPitch as usize
+        dst += dstPitch as usize
+    }
+}
+
+/// ImFontAtlasTextureBlockPostProcess: may change the pixels in place.
+export fn fontAtlasTextureBlockPostProcess(data: *FontAtlasPostProcessData) {
+    // The multiply operator of old.
+    if data.fontSrc.rasterizerMultiply != 1.0 {
+        fontAtlasTextureBlockPostProcessMultiply(data, data.fontSrc.rasterizerMultiply)
+    }
+}
+
+export fn fontAtlasTextureBlockPostProcessMultiply(data: *FontAtlasPostProcessData, multiplyFactor: f32) {
+    local pixels = data.pixels as usize
+    local pitch = data.pitch as usize
+    if data.format == TextureFormat.Alpha8 {
+        for ny in 0..data.height {
+            local p = pixels as *u8
+            for nx in 0..data.width {
+                local v = (p[nx] as f32 * multiplyFactor) as u32
+                p[nx] = (v < 255 ? v : 255) as u8
+            }
+            pixels += pitch
+        }
+    } else {
+        for ny in 0..data.height {
+            local p = pixels as *u32
+            for nx in 0..data.width {
+                local a = (((p[nx] >> 24) & 0xFF) as f32 * multiplyFactor) as u32
+                if a > 255 { a = 255 }
+                p[nx] = (p[nx] & 0x00FFFFFF) | (a << 24)
+            }
+            pixels += pitch
+        }
+    }
+}
+
+/// ImFontAtlasTextureBlockFill: one color, for custom rectangles.
+export fn fontAtlasTextureBlockFill(dstTex: *TextureData, dstX: i32, dstY: i32, w: i32, h: i32, col: u32) {
+    if dstTex.format == TextureFormat.Alpha8 {
+        local alpha = (col >> 24) as u8
+        for y in 0..h {
+            local p = dstTex.pixelsAt(dstX, dstY + y)
+            for x in 0..w { p[x] = alpha }
+        }
+    } else {
+        for y in 0..h {
+            local p = dstTex.pixelsAt(dstX, dstY + y) as *void as *u32
+            for x in 0..w { p[x] = col }
+        }
+    }
+}
+
+/// ImFontAtlasTextureBlockCopy: between two textures of the same format.
+export fn fontAtlasTextureBlockCopy(srcTex: *TextureData, srcX: i32, srcY: i32, dstTex: *TextureData, dstX: i32,
+    dstY: i32, w: i32, h: i32) {
+    assert!(srcTex.pixels.length() > 0 && dstTex.pixels.length() > 0)
+    assert!(srcTex.format == dstTex.format)
+    assert!(srcX >= 0 && srcX + w <= srcTex.width)
+    assert!(srcY >= 0 && srcY + h <= srcTex.height)
+    assert!(dstX >= 0 && dstX + w <= dstTex.width)
+    assert!(dstY >= 0 && dstY + h <= dstTex.height)
+    for y in 0..h {
+        memcpy(dstTex.pixelsAt(dstX, dstY + y) as *void, srcTex.pixelsAt(srcX, srcY + y) as *void,
+            (w * dstTex.bytesPerPixel) as usize)
+    }
+}
+
+export fn fontAtlasTextureBlockQueueUpload(atlas: *FontAtlas, tex: *TextureData, x: i32, y: i32, w: i32, h: i32) {
+    textureDataQueueUpload(tex, x, y, w, h)
+    atlas.texIsBuilt = false
+}
+
+/// ImFontAtlasBuildRenderBitmapFromString: white where `inStr` has `markerChar`. The rows are `w` of the strings.
+export fn fontAtlasBuildRenderBitmapFromString(atlas: *FontAtlas, x: i32, y: i32, w: i32, h: i32, inStr: []str,
+    markerChar: u8) {
+    local tex = atlas.texData
+    assert!(x >= 0 && x + w <= tex.width)
+    assert!(y >= 0 && y + h <= tex.height)
+
+    for offY in 0..h {
+        local row = inStr[offY as usize]
+        if tex.format == TextureFormat.Alpha8 {
+            local p = tex.pixelsAt(x, y + offY)
+            for offX in 0..w { p[offX] = row[offX as usize] == markerChar ? 0xFF : 0x00 }
+        } else {
+            local p = tex.pixelsAt(x, y + offY) as *void as *u32
+            for offX in 0..w { p[offX] = row[offX as usize] == markerChar ? COL32_WHITE : COL32_BLACK_TRANS }
+        }
+    }
+}
+
+/// ImFontAtlasBuildGetOversampleFactors: (horizontal, vertical), of the stb_truetype loader.
+export fn fontAtlasBuildGetOversampleFactors(src: *FontConfig, baked: *FontBaked) -> (i32, i32) {
+    // No horizontal oversampling above 36 pixels.
+    local rasterSize = baked.size * baked.rasterizerDensity * src.rasterizerDensity
+    local h: i32 = src.oversampleH != 0 ? src.oversampleH as i32 : (rasterSize > 36.0 || src.pixelSnapH) ? 1 : 2
+    local v: i32 = src.oversampleV != 0 ? src.oversampleV as i32 : 1
+    return (h, v)
+}
+
+/// ImFontAtlasPackInit: an empty packer over the current texture.
+export fn fontAtlasPackInit(atlas: *FontAtlas) {
+    local tex = atlas.texData
+    local builder = atlas.builder
+
+    // Fewer nodes would save little memory and waste texture space.
+    local packNodeCount = tex.width / 2
+    builder.packNodes.clear()
+    builder.packNodes.reserve(packNodeCount as usize)
+    for i in 0..packNodeCount { builder.packNodes.push(Node {}) }
+    initTarget(&builder.packContext, tex.width, tex.height, builder.packNodes.asMutSlice())
+    builder.rectsPackedSurface = 0
+    builder.rectsPackedCount = 0
+    builder.maxRectSizeX = 0
+    builder.maxRectSizeY = 0
+    builder.maxRectBoundsX = 0
+    builder.maxRectBoundsY = 0
+}
+
+// A free list in `rectsIndex`.
+fn fontAtlasPackAllocRectEntry(atlas: *FontAtlas, rectIdx: i32) -> FontAtlasRectId {
+    local builder = atlas.builder
+    local indexIdx: i32 = 0
+    local indexEntry: *FontAtlasRectEntry = nil
+    if builder.rectsIndexFreeListStart < 0 {
+        builder.rectsIndex.push(FontAtlasRectEntry {})
+        indexIdx = builder.rectsIndex.length() as i32 - 1
+        indexEntry = builder.rectsIndex.get(indexIdx as usize)
+    } else {
+        indexIdx = builder.rectsIndexFreeListStart
+        indexEntry = builder.rectsIndex.get(indexIdx as usize)
+        assert!(!indexEntry.isUsed && indexEntry.generation > 0)   // raised when it was discarded
+        builder.rectsIndexFreeListStart = indexEntry.targetIndex
+    }
+    indexEntry.targetIndex = rectIdx
+    indexEntry.isUsed = true
+    return fontAtlasRectIdMake(indexIdx, indexEntry.generation)
+}
+
+// Overwrites an entry, for a repack. `indexEntry` is in `rectsIndex`.
+fn fontAtlasPackReuseRectEntry(atlas: *FontAtlas, indexEntry: *FontAtlasRectEntry) -> FontAtlasRectId {
+    assert!(indexEntry.isUsed)
+    local builder = atlas.builder
+    indexEntry.targetIndex = builder.rects.length() as i32 - 1
+    local indexIdx = ((indexEntry as usize - builder.rectsIndex.get(0) as usize) / sizeOf(FontAtlasRectEntry)) as i32
+    return fontAtlasRectIdMake(indexIdx, indexEntry.generation)
+}
+
+/// ImFontAtlasPackDiscardRect: discard many, then repack.
+export fn fontAtlasPackDiscardRect(atlas: *FontAtlas, id: FontAtlasRectId) {
+    assert!(id != FONT_ATLAS_RECT_ID_INVALID)
+
+    local rect = fontAtlasPackGetRect(atlas, id)
+
+    local builder = atlas.builder
+    local indexIdx = fontAtlasRectIdGetIndex(id)
+    local indexEntry = builder.rectsIndex.get(indexIdx as usize)
+    assert!(indexEntry.isUsed && indexEntry.targetIndex >= 0)
+    indexEntry.isUsed = false
+    indexEntry.targetIndex = builder.rectsIndexFreeListStart
+    indexEntry.generation = (indexEntry.generation + 1) & RECT_ID_GENERATION_MAX
+    if indexEntry.generation == 0 { indexEntry.generation = 1 }    // never 0 again
+
+    local packPadding = atlas.texGlyphPadding
+    builder.rectsIndexFreeListStart = indexIdx
+    builder.rectsDiscardedCount += 1
+    builder.rectsDiscardedSurface += (rect.w as i32 + packPadding) * (rect.h as i32 + packPadding)
+    rect.w = 0      // not packed again
+    rect.h = 0
+}
+
+/// ImFontAtlasPackAddRect. It may make a new texture. With `overwriteEntry` it fills that entry.
+export fn fontAtlasPackAddRect(atlas: *FontAtlas, w: i32, h: i32,
+    overwriteEntry: *FontAtlasRectEntry = nil) -> FontAtlasRectId {
+    assert!(w > 0 && w <= 0xFFFF)
+    assert!(h > 0 && h <= 0xFFFF)
+
+    local builder = atlas.builder
+    local packPadding = atlas.texGlyphPadding
+    builder.maxRectSizeX = maxI(builder.maxRectSizeX, w)
+    builder.maxRectSizeY = maxI(builder.maxRectSizeY, h)
+
+    local r = TextureRect { x: 0, y: 0, w: w as u16, h: h as u16 }
+    local attemptsRemaining: i32 = 3
+    while attemptsRemaining >= 0 {
+        local packR: [Rect; 1] = [Rect { w: w + packPadding, h: h + packPadding }]
+        packRects(&builder.packContext, packR[0..])
+        r.x = packR[0].x as u16
+        r.y = packR[0].y as u16
+        if packR[0].wasPacked != 0 { break }
+
+        if attemptsRemaining == 0 || builder.lockDisableResize { return FONT_ATLAS_RECT_ID_INVALID }
+
+        // Make room. Rare.
+        fontAtlasTextureMakeSpace(atlas)
+        attemptsRemaining -= 1
+    }
+
+    builder.maxRectBoundsX = maxI(builder.maxRectBoundsX, r.x as i32 + r.w as i32 + packPadding)
+    builder.maxRectBoundsY = maxI(builder.maxRectBoundsY, r.y as i32 + r.h as i32 + packPadding)
+    builder.rectsPackedCount += 1
+    builder.rectsPackedSurface += (w + packPadding) * (h + packPadding)
+
+    builder.rects.push(r)
+    if overwriteEntry != nil { return fontAtlasPackReuseRectEntry(atlas, overwriteEntry) }
+    return fontAtlasPackAllocRectEntry(atlas, builder.rects.length() as i32 - 1)
+}
+
+/// ImFontAtlasPackGetRect: panics on an old id. The pointer is good until the next rectangle is added.
+export fn fontAtlasPackGetRect(atlas: *FontAtlas, id: FontAtlasRectId) -> *TextureRect {
+    assert!(id != FONT_ATLAS_RECT_ID_INVALID)
+    local indexIdx = fontAtlasRectIdGetIndex(id)
+    local builder = atlas.builder
+    local indexEntry = builder.rectsIndex.get(indexIdx as usize)
+    assert!(indexEntry.generation == fontAtlasRectIdGetGeneration(id))
+    assert!(indexEntry.isUsed)
+    return builder.rects.get(indexEntry.targetIndex as usize)
+}
+
+/// ImFontAtlasPackGetRectSafe: nil on an id that is not there.
+export fn fontAtlasPackGetRectSafe(atlas: *FontAtlas, id: FontAtlasRectId) -> *TextureRect {
+    if id == FONT_ATLAS_RECT_ID_INVALID { return nil }
+    local indexIdx = fontAtlasRectIdGetIndex(id)
+    if atlas.builder == nil { fontAtlasBuildInit(atlas) }
+    local builder = atlas.builder
+    if indexIdx >= builder.rectsIndex.length() as i32 { return nil }
+    local indexEntry = builder.rectsIndex.get(indexIdx as usize)
+    if indexEntry.generation != fontAtlasRectIdGetGeneration(id) || !indexEntry.isUsed { return nil }
+    return builder.rects.get(indexEntry.targetIndex as usize)
+}

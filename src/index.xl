@@ -4,6 +4,21 @@
 export * from "core/types"
 export * from "core/io"
 export * from "core/platform_io"
+export * from "core/fonts"
+export { Wchar } from "core/text"
+export { ID } from "core/hash"
 export * from "draw/texture"
 export * from "draw/list"
 export * from "draw/data"
+export * from "draw/font_config"
+export { FontAtlas } from "draw/font_atlas"
+export { Font, FontBaked } from "draw/font"
+export { TEXT_CPU_FINE_CLIP, TEXT_WRAP_KEEP_BLANKS, TEXT_STOP_ON_NEW_LINE } from "draw/font_text"
+export { FontGlyphRangesBuilder } from "draw/font_ranges"
+export { FontLoader } from "draw/font_internal"
+export { fontAtlasUpdateNewFrame } from "draw/font_atlas_pack"
+export { fontAtlasAddDrawListSharedData, fontAtlasRemoveDrawListSharedData } from "draw/font_atlas_build"
+export { fontAtlasGetMouseCursorTexData, MOUSE_CURSOR_NONE, MOUSE_CURSOR_ARROW, MOUSE_CURSOR_TEXT_INPUT,
+    MOUSE_CURSOR_RESIZE_ALL, MOUSE_CURSOR_RESIZE_NS, MOUSE_CURSOR_RESIZE_EW, MOUSE_CURSOR_RESIZE_NESW,
+    MOUSE_CURSOR_RESIZE_NWSE, MOUSE_CURSOR_HAND, MOUSE_CURSOR_WAIT, MOUSE_CURSOR_PROGRESS, MOUSE_CURSOR_NOT_ALLOWED,
+    MOUSE_CURSOR_COUNT } from "draw/font_atlas_texdata"

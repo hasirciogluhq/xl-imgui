@@ -1,0 +1,72 @@
+// ImGuiStorage of imgui.cpp: values by key, sorted by key. Only what the font atlas uses. The union of the original is
+// a pointer here; an integer is kept in it.
+
+from "std" import Vec
+from "hash" import ID
+
+/// ImGuiStoragePair.
+export struct StoragePair { key: ID, val: *void }
+
+export class Storage {
+    data: Vec<StoragePair>
+
+    fn init(self) { }
+
+    fn clear(self) { self.data.clear() }
+
+    /// ImLowerBound: the index of the first pair whose key is not below `key`.
+    fn lowerBound(self, key: ID) -> usize {
+        local first: usize = 0
+        local count = self.data.length()
+        while count > 0 {
+            local half = count >> 1
+            local mid = first + half
+            if self.data.get(mid).key < key {
+                first = mid + 1
+                count -= half + 1
+            } else {
+                count = half
+            }
+        }
+        return first
+    }
+
+    fn holds(self, at: usize, key: ID) -> bool { return at < self.data.length() && self.data.get(at).key == key }
+
+    fn getInt(self, key: ID, defaultVal: i32 = 0) -> i32 {
+        local at = self.lowerBound(key)
+        if !self.holds(at, key) { return defaultVal }
+        return self.data.get(at).val as usize as u32 as i32
+    }
+
+    fn setInt(self, key: ID, val: i32) { self.setVoidPtr(key, val as u32 as usize as *void) }
+
+    fn getVoidPtr(self, key: ID) -> *void {
+        local at = self.lowerBound(key)
+        if !self.holds(at, key) { return nil }
+        return self.data.get(at).val
+    }
+
+    /// The place of the value, added as nil when missing. Valid until a new key is added.
+    fn getVoidPtrRef(self, key: ID) -> **void {
+        local at = self.lowerBound(key)
+        if !self.holds(at, key) { self.data.insert(at, StoragePair { key: key, val: nil }) }
+        return &self.data.get(at).val
+    }
+
+    fn setVoidPtr(self, key: ID, val: *void) { *self.getVoidPtrRef(key) = val }
+}
+
+#if test
+from "std" import assert
+
+@test fn storageKeepsItsKeysSorted() {
+    local storage = Storage()
+    assert!(storage.getInt(5, -1) == -1)
+    storage.setInt(9, -7)
+    storage.setInt(5, 3)
+    storage.setInt(5, 4)
+    assert!(storage.getInt(5) == 4 && storage.getInt(9) == -7 && storage.data.length() == 2)
+    assert!(storage.data.get(0).key == 5 && storage.getVoidPtr(1) == nil)
+}
+#endif

@@ -4,6 +4,13 @@ Copyright 2026 hasirciogluhq
 This product is licensed under the Apache License, Version 2.0.
 
 src/stb/ ports stb_truetype and stb_rect_pack by Sean Barrett (public domain or MIT).
+src/draw/font_default.xl ports stb_decompress from his stb.h (public domain).
+
+Two fonts are embedded, both under the MIT License, with the permission notice below and these copyrights:
+ProggyClean.ttf (src/draw/font_data_proggy_clean.xl): Copyright (c) 2004, 2005 Tristan Grimmer
+ProggyForever, a minimal part (src/draw/font_data_proggy_forever.xl): Copyright (c) 2026 Disco Hello,
+Copyright (c) 2019, 2023 Tristan Grimmer
+
 The test fonts and their licenses are listed in test/parity/fonts/README.md.
 
 It is a port of Dear ImGui (https://github.com/ocornut/imgui), used under this license:

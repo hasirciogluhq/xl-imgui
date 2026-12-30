@@ -1,0 +1,358 @@
+// The data imgui_draw.cpp bakes into the atlas besides glyphs: the white pixel and the mouse cursors, the anti-aliased
+// lines and the round corners.
+
+from "std" import assert
+from "../core/types" import Vec2, Vec4, PI, FLT_MAX, cosF, sinF, acosF, ceilF, rsqrtPrecise, clampF, clampI,
+    minF, maxF, minI, maxI
+from "texture" import TextureData, TextureFormat
+from "font_config" import FontAtlasRect, FONT_ATLAS_NO_MOUSE_CURSORS, FONT_ATLAS_NO_BAKED_LINES,
+    FONT_ATLAS_NO_BAKED_ROUND_CORNERS, FONT_ATLAS_RECT_ID_INVALID
+from "font_internal" import TEX_LINES_WIDTH_MAX, TEX_LINES_SAMPLE_COUNT, TEX_LINES_DETAILED_WIDTH_COUNT,
+    TEX_CORNERS_ROUNDING_MAX, TEX_CORNERS_THICKNESS_MAX
+from "font_atlas" import FontAtlas
+from "font_atlas_pack" import fontAtlasBuildRenderBitmapFromString, fontAtlasPackGetRect
+from "font_cursor_data" import TEX_DATA_W, TEX_DATA_H, TEX_DATA_PIXELS
+
+/// ImGuiMouseCursor.
+export const MOUSE_CURSOR_NONE: i32 = -1
+export const MOUSE_CURSOR_ARROW: i32 = 0
+export const MOUSE_CURSOR_TEXT_INPUT: i32 = 1
+export const MOUSE_CURSOR_RESIZE_ALL: i32 = 2
+export const MOUSE_CURSOR_RESIZE_NS: i32 = 3
+export const MOUSE_CURSOR_RESIZE_EW: i32 = 4
+export const MOUSE_CURSOR_RESIZE_NESW: i32 = 5
+export const MOUSE_CURSOR_RESIZE_NWSE: i32 = 6
+export const MOUSE_CURSOR_HAND: i32 = 7
+export const MOUSE_CURSOR_WAIT: i32 = 8
+export const MOUSE_CURSOR_PROGRESS: i32 = 9
+export const MOUSE_CURSOR_NOT_ALLOWED: i32 = 10
+export const MOUSE_CURSOR_COUNT: i32 = 11
+
+/// Position, size and offset of each cursor in the texture data.
+const CURSOR_DATA: [[i32; 6]; 11] = [
+    [0, 3, 12, 19, 0, 0],      // arrow
+    [13, 0, 7, 16, 1, 8],      // text input
+    [31, 0, 23, 23, 11, 11],   // resize all
+    [21, 0, 9, 23, 4, 11],     // resize NS
+    [55, 18, 23, 9, 11, 4],    // resize EW
+    [73, 0, 17, 17, 8, 8],     // resize NESW
+    [55, 0, 17, 17, 8, 8],     // resize NWSE
+    [91, 0, 17, 22, 5, 0],     // hand
+    [0, 3, 12, 19, 0, 0],      // wait: the arrow, plus what draws the cursor
+    [0, 3, 12, 19, 0, 0],      // progress: the same
+    [109, 0, 13, 15, 6, 7],    // not allowed
+]
+
+/// ImFontAtlasGetMouseCursorTexData: offset, size and the texture coordinates of the two layers of a software cursor.
+export fn fontAtlasGetMouseCursorTexData(atlas: *FontAtlas, cursorType: i32, outOffset: *Vec2, outSize: *Vec2,
+    outUvBorder: *[Vec2; 2], outUvFill: *[Vec2; 2]) -> bool {
+    if cursorType <= MOUSE_CURSOR_NONE || cursorType >= MOUSE_CURSOR_COUNT { return false }
+    if (atlas.flags & FONT_ATLAS_NO_MOUSE_CURSORS) != 0 { return false }
+
+    local r = fontAtlasPackGetRect(atlas, atlas.builder.packIdMouseCursors)
+    local data = CURSOR_DATA[cursorType as usize]
+    local pos = Vec2 { x: data[0] as f32 + r.x as f32, y: data[1] as f32 + r.y as f32 }
+    local size = Vec2 { x: data[2] as f32, y: data[3] as f32 }
+    *outSize = size
+    *outOffset = Vec2 { x: data[4] as f32, y: data[5] as f32 }
+    local scale = atlas.texUvScale
+    (*outUvBorder)[0] = Vec2 { x: pos.x * scale.x, y: pos.y * scale.y }
+    (*outUvBorder)[1] = Vec2 { x: (pos.x + size.x) * scale.x, y: (pos.y + size.y) * scale.y }
+    pos.x += (TEX_DATA_W + 1) as f32
+    (*outUvFill)[0] = Vec2 { x: pos.x * scale.x, y: pos.y * scale.y }
+    (*outUvFill)[1] = Vec2 { x: (pos.x + size.x) * scale.x, y: (pos.y + size.y) * scale.y }
+    return true
+}
+
+fn fontAtlasBuildUpdateTexDataBasic(atlas: *FontAtlas) {
+    // Packed under an id, to find it again after a resize.
+    local builder = atlas.builder
+    local noCursors = (atlas.flags & FONT_ATLAS_NO_MOUSE_CURSORS) != 0
+    local packW = noCursors ? 2 : TEX_DATA_W * 2 + 1
+    local packH = noCursors ? 2 : TEX_DATA_H
+
+    local r = FontAtlasRect {}
+    local addAndDraw = !atlas.getCustomRect(builder.packIdMouseCursors, &r)
+    if addAndDraw {
+        builder.packIdMouseCursors = atlas.addCustomRect(packW, packH, &r)
+        assert!(builder.packIdMouseCursors != FONT_ATLAS_RECT_ID_INVALID)
+
+        if noCursors {
+            local white: [str; 2] = ["XX", "XX"]
+            fontAtlasBuildRenderBitmapFromString(atlas, r.x as i32, r.y as i32, 2, 2, white[0..], b'X')
+        } else {
+            // The 2x2 white pixels and the cursors.
+            local xForWhite = r.x as i32
+            local xForBlack = r.x as i32 + TEX_DATA_W + 1
+            local rows: [str; 27] = TEX_DATA_PIXELS
+            fontAtlasBuildRenderBitmapFromString(atlas, xForWhite, r.y as i32, TEX_DATA_W, TEX_DATA_H, rows[0..], b'.')
+            fontAtlasBuildRenderBitmapFromString(atlas, xForBlack, r.y as i32, TEX_DATA_W, TEX_DATA_H, rows[0..], b'X')
+        }
+    }
+
+    atlas.texUvWhitePixel = Vec2 { x: (r.x as f32 + 0.5) * atlas.texUvScale.x,
+        y: (r.y as f32 + 0.5) * atlas.texUvScale.y }
+}
+
+/// IM_DRAWLIST_ARCFAST_TABLE_SIZE.
+const ARC_FAST_TABLE_SIZE: i32 = 48
+const CORNER_POINTS_MAX = 15      // ARC_FAST_TABLE_SIZE / 4 + 3
+
+/// IM_DRAWLIST_CIRCLE_AUTO_SEGMENT_CALC.
+fn circleAutoSegmentCount(radius: f32, maxError: f32) -> i32 {
+    local count = ceilF(PI / acosF(1.0 - minF(maxError, radius) / radius)) as i32
+    return clampI(((count + 1) / 2) * 2, 4, 512)
+}
+
+/// CalcCornerArcStepAndCount: (step, count) for a quarter of the arc table.
+fn calcCornerArcStepAndCount(segmentCount: i32) -> (i32, i32) {
+    local arcStep = clampI(ARC_FAST_TABLE_SIZE / segmentCount, 1, ARC_FAST_TABLE_SIZE / 4)
+    local arcStepCount = (ARC_FAST_TABLE_SIZE / 4) / arcStep
+    if arcStep * arcStepCount != ARC_FAST_TABLE_SIZE / 4 { arcStep = (ARC_FAST_TABLE_SIZE / 4) / arcStepCount }
+    return (arcStep, arcStepCount)
+}
+
+// The corner as the tessellation draws it, as half spaces.
+fn initCornerGeometry(cx: f32, cy: f32, rounding: f32, circleSegmentMaxError: f32, lineNormals: *Vec2,
+    lineDistances: *f32) -> i32 {
+    local autoSegCount = circleAutoSegmentCount(rounding, circleSegmentMaxError)
+    local (arcStep, arcStepCount) = calcCornerArcStepAndCount(autoSegCount)
+    local arcPointCount = arcStepCount + 1
+
+    // The points of the arc, with a straight segment at each end.
+    local points: [Vec2; CORNER_POINTS_MAX] = [Vec2 {}; CORNER_POINTS_MAX]
+    local numPoints: usize = 0
+
+    points[numPoints] = Vec2 { x: cx - rounding, y: cy + 1.0 }
+    numPoints += 1
+
+    local da = (arcStep as f32 / ARC_FAST_TABLE_SIZE as f32) * PI * 2.0
+    local a = PI
+    for i in 0..arcPointCount {
+        local dx = cosF(a)
+        local dy = sinF(a)
+        points[numPoints] = Vec2 { x: cx + dx * rounding, y: cy + dy * rounding }
+        numPoints += 1
+        a += da
+    }
+
+    points[numPoints] = Vec2 { x: cx + 1.0, y: cy - rounding }
+    numPoints += 1
+
+    for i in 0..numPoints - 1 {
+        local diffX = points[i + 1].x - points[i].x
+        local diffY = points[i + 1].y - points[i].y
+        local d2 = diffX * diffX + diffY * diffY
+        local invD = rsqrtPrecise(d2)
+        lineNormals[i].x = diffY * invD          // the normal points out
+        lineNormals[i].y = -diffX * invD
+        lineDistances[i] = -(points[i].x * lineNormals[i].x + points[i].y * lineNormals[i].y)
+    }
+
+    return numPoints as i32 - 1
+}
+
+// The distance to the convex shape of the lines.
+fn sampleConvex(x: f32, y: f32, lineNormals: *Vec2, lineDistances: *f32, numLines: i32) -> f32 {
+    local result = -FLT_MAX
+    for i in 0..numLines {
+        local d = lineNormals[i].x * x + lineNormals[i].y * y + lineDistances[i]
+        if d > result { result = d }
+    }
+    return result
+}
+
+fn sampleCornerFillOrStroke(x: f32, y: f32, thickness: f32, lineNormals: *Vec2, lineDistances: *f32,
+    numLines: i32) -> u8 {
+    local d = sampleConvex(x, y, lineNormals, lineDistances, numLines)
+    local aaWidth: f32 = 1.0
+    if thickness == 0.0 {
+        return (clampF(1.0 - (d + aaWidth * 0.5) / aaWidth, 0.0, 1.0) * 255.0) as u8
+    }
+    local outer = 1.0 - (d + aaWidth * 0.5) / aaWidth
+    local inner = (d + thickness + aaWidth * 0.5) / aaWidth
+    return (clampF(minF(inner, outer), 0.0, 1.0) * 255.0) as u8
+}
+
+fn fontAtlasBuildUpdateTexDataCorners(atlas: *FontAtlas) {
+    if (atlas.flags & FONT_ATLAS_NO_BAKED_ROUND_CORNERS) != 0 { return }
+
+    local tex = atlas.texData
+    local builder = atlas.builder
+
+    local circleSegmentMaxError: f32 = 0.30     // the default of ImGuiStyle::CircleTessellationMaxError
+
+    local r = FontAtlasRect {}
+    local addAndDraw = !atlas.getCustomRect(builder.packIdCornersTexData, &r)
+    if addAndDraw {
+        // Thickness 0 is filled, above it are strokes.
+        local packW: i32 = 0
+        local packH: i32 = 0
+        for thickness in 0..TEX_CORNERS_THICKNESS_MAX {
+            local isFilled = thickness == 0
+            local rowWidth: i32 = 0
+            local rowHeight: i32 = 0
+            for n in 0..TEX_CORNERS_ROUNDING_MAX {
+                local rounding = n + 1
+                local size = isFilled ? rounding + 1 : maxI(rounding, thickness)
+                rowWidth += size + 2
+                rowHeight = maxI(rowHeight, size + 2)
+            }
+            packW = maxI(packW, rowWidth)
+            packH += rowHeight
+        }
+        builder.packIdCornersTexData = atlas.addCustomRect(packW, packH, &r)
+        assert!(builder.packIdCornersTexData != FONT_ATLAS_RECT_ID_INVALID)
+    }
+
+    local y = r.y as i32
+    local lineNormals: [Vec2; CORNER_POINTS_MAX] = [Vec2 {}; CORNER_POINTS_MAX]
+    local lineDistances: [f32; CORNER_POINTS_MAX] = [0.0; CORNER_POINTS_MAX]
+    for thickness in 0..TEX_CORNERS_THICKNESS_MAX {
+        local isFilled = thickness == 0
+        local x = r.x as i32
+        local rowHeight: i32 = 0
+        for n in 0..TEX_CORNERS_ROUNDING_MAX {
+            // Filled: one more pixel on the fill side, so that the anti-aliasing does not bleed into the edges.
+            local rounding = n + 1
+            local size = isFilled ? rounding + 1 : maxI(rounding, thickness)
+            local w = size + 2
+            local h = size + 2
+
+            local cx = 1.0 + (n + 1) as f32
+            local cy = 1.0 + (n + 1) as f32
+            assert!(x + w <= r.x as i32 + r.w as i32 && y + h <= r.y as i32 + r.h as i32)
+            local numLines = initCornerGeometry(cx, cy, rounding as f32, circleSegmentMaxError, &lineNormals[0],
+                &lineDistances[0])
+
+            if addAndDraw {
+                for ly in 0..h {
+                    local bytes = tex.pixelsAt(x, y + ly)
+                    local words = bytes as *void as *u32
+                    for lx in 0..w {
+                        local alpha = sampleCornerFillOrStroke(lx as f32 + 0.5, ly as f32 + 0.5, thickness as f32,
+                            &lineNormals[0], &lineDistances[0], numLines)
+                        if tex.format == TextureFormat.Alpha8 {
+                            bytes[lx] = alpha
+                        } else {
+                            words[lx] = 0x00FFFFFF | (alpha as u32 << 24)
+                        }
+                    }
+                }
+            }
+
+            local uv0 = Vec2 { x: (x + 1) as f32 * atlas.texUvScale.x, y: (y + 1) as f32 * atlas.texUvScale.y }
+            local uv1 = Vec2 { x: (x + 1 + size) as f32 * atlas.texUvScale.x,
+                y: (y + 1 + size) as f32 * atlas.texUvScale.y }
+            builder.texUvCorners[(n + thickness * TEX_CORNERS_ROUNDING_MAX) as usize] = Vec4 {
+                x: uv0.x, y: uv0.y, z: uv1.x, w: uv1.y }
+
+            x += w
+            rowHeight = maxI(rowHeight, h)
+        }
+        y += rowHeight
+    }
+}
+
+/// A texel of a line: white with an alpha.
+fn writeLineTexel(tex: *TextureData, row: *u8, at: i32, alpha: u8) {
+    if tex.format == TextureFormat.Alpha8 {
+        row[at] = alpha
+    } else {
+        local words = row as *void as *u32
+        words[at] = 0x00FFFFFF | (alpha as u32 << 24)
+    }
+}
+
+fn fontAtlasBuildUpdateTexDataLines(atlas: *FontAtlas) {
+    if (atlas.flags & FONT_ATLAS_NO_BAKED_LINES) != 0 { return }
+
+    local tex = atlas.texData
+    local builder = atlas.builder
+
+    local r = FontAtlasRect {}
+    local addAndDraw = !atlas.getCustomRect(builder.packIdLinesTexData, &r)
+    if addAndDraw {
+        // +2 for the end caps, +1 for the row of zero width.
+        builder.packIdLinesTexData = atlas.addCustomRect(TEX_LINES_WIDTH_MAX + 2,
+            TEX_LINES_WIDTH_MAX + 1 + TEX_LINES_DETAILED_WIDTH_COUNT, &r)
+        assert!(builder.packIdLinesTexData != FONT_ATLAS_RECT_ID_INVALID)
+    }
+
+    local rx = r.x as i32
+    local ry = r.y as i32
+    local rw = r.w as i32
+    local rh = r.h as i32
+    for n in 0..TEX_LINES_WIDTH_MAX + 1 {
+        // At least two empty pixels at the ends around the solid ones.
+        local y = n
+        local lineWidth = n
+        local padLeft = (rw - lineWidth) / 2
+        local padRight = rw - (padLeft + lineWidth)
+        assert!(padLeft + lineWidth + padRight == rw && y < rh)
+
+        if addAndDraw {
+            local row = tex.pixelsAt(rx, ry + y)
+            for i in 0..padLeft { writeLineTexel(tex, row, i, 0x00) }
+            for i in 0..lineWidth { writeLineTexel(tex, row, padLeft + i, 0xFF) }
+            for i in 0..padRight { writeLineTexel(tex, row, padLeft + lineWidth + i, 0x00) }
+        }
+
+        local uv0 = Vec2 { x: ((rx + padLeft) as f32 - 0.5) * atlas.texUvScale.x,
+            y: (ry + y) as f32 * atlas.texUvScale.y }
+        local uv1 = Vec2 { x: ((rx + padLeft + lineWidth) as f32 + 0.5) * atlas.texUvScale.x,
+            y: (ry + y + 1) as f32 * atlas.texUvScale.y }
+        local halfV = (uv0.y + uv1.y) * 0.5       // the middle of the row, against sampling artifacts
+        local invLineWidth: f32 = lineWidth > 0 ? 1.0 / lineWidth as f32 : 0.0
+        builder.texUvLines[n as usize] = Vec4 { x: uv0.x, y: uv1.x, z: halfV, w: invLineWidth }
+    }
+
+    // Super sampled textures for the small widths, to change smoothly between sizes.
+    local ramp: [u8; 4] = [0; 4]
+    for n in 0..TEX_LINES_SAMPLE_COUNT { ramp[n as usize] = ((n as f32 / TEX_LINES_SAMPLE_COUNT as f32) * 255.0) as u8 }
+
+    for n in 0..TEX_LINES_DETAILED_WIDTH_COUNT {
+        local y = TEX_LINES_WIDTH_MAX + 1 + n
+        local lineWidth = 1 + n
+        assert!(TEX_LINES_SAMPLE_COUNT + lineWidth + TEX_LINES_SAMPLE_COUNT <= rw && y < rh)
+
+        if addAndDraw {
+            local row = tex.pixelsAt(rx, ry + y)
+            local idx: i32 = 0
+            for i in 0..TEX_LINES_SAMPLE_COUNT {
+                writeLineTexel(tex, row, idx, ramp[i as usize])
+                idx += 1
+            }
+            for i in 0..lineWidth {
+                writeLineTexel(tex, row, idx, 0xFF)
+                idx += 1
+            }
+            local i: i32 = TEX_LINES_SAMPLE_COUNT - 1
+            while i >= 0 {
+                writeLineTexel(tex, row, idx, ramp[i as usize])
+                idx += 1
+                i -= 1
+            }
+            while idx < rw {
+                writeLineTexel(tex, row, idx, 0x00)
+                idx += 1
+            }
+        }
+
+        local uv0 = Vec2 { x: (rx as f32 + 0.5) * atlas.texUvScale.x, y: (ry + y) as f32 * atlas.texUvScale.y }
+        local uv1 = Vec2 {
+            x: (rx as f32 - 0.5 + (TEX_LINES_SAMPLE_COUNT * 2) as f32 + lineWidth as f32) * atlas.texUvScale.x,
+            y: (ry + y + 1) as f32 * atlas.texUvScale.y }
+        local halfV = (uv0.y + uv1.y) * 0.5
+        local invLineWidth = 1.0 / (1.0 + n as f32 / TEX_LINES_SAMPLE_COUNT as f32)
+        builder.texUvLines[(TEX_LINES_WIDTH_MAX + 1 + n) as usize] = Vec4 {
+            x: uv0.x, y: uv1.x, z: halfV, w: invLineWidth }
+    }
+}
+
+/// ImFontAtlasBuildUpdateTexData: draws what is missing and takes the coordinates again.
+export fn fontAtlasBuildUpdateTexData(atlas: *FontAtlas) {
+    fontAtlasBuildUpdateTexDataBasic(atlas)
+    fontAtlasBuildUpdateTexDataLines(atlas)
+    fontAtlasBuildUpdateTexDataCorners(atlas)
+}

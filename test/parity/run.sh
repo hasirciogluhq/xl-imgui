@@ -25,3 +25,10 @@ ${CXX:-c++} -std=c++17 -O0 -ffp-contract=off -DIMGUI_DISABLE_SSE -Iimgui test/pa
 xl run test/parity/truetype.xl >"$work/truetype.txt"
 diff test/parity/truetype.golden "$work/truetype.txt"
 echo "same: $(wc -l <test/parity/truetype.golden | tr -d ' ') lines"
+
+${CXX:-c++} -std=c++17 -O0 -ffp-contract=off -DIMGUI_DISABLE_SSE -Iimgui test/parity/text.cpp \
+  imgui/imgui.cpp imgui/imgui_draw.cpp imgui/imgui_tables.cpp imgui/imgui_widgets.cpp -o "$work/text"
+"$work/text" >test/parity/text.golden
+xl run test/parity/text.xl >"$work/text.txt"
+diff test/parity/text.golden "$work/text.txt"
+echo "same: $(wc -l <test/parity/text.golden | tr -d ' ') lines"
