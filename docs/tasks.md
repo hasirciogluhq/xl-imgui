@@ -4,7 +4,7 @@ Updated 2026-12-30. Stages are in [plan.md](plan.md).
 
 ## State
 
-- The package is on GitHub (`hasirciogluhq/xl-imgui`). CI passes on Linux and Windows, the parity check included.
+- The package is on GitHub (`hasirciogluhq/xl-imgui`). CI is red since `d1014be`: the `shapes.xl` diff fails on Linux (see below).
 - On `main`: part of the draw list, the mouse part of `IO`, the xl-window backend, the complete Metal renderer,
   the stb ports, the font system and text drawing with the embedded fonts, `examples/shapes.xl` and the tests.
 - In the working tree, not committed yet: the rest of `ImDrawList` (paths, lines, rounding, circles, curves, concave
