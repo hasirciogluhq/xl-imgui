@@ -1,0 +1,343 @@
+// ImTriangulator and ImDrawList::AddConcavePolyFilled: ear clipping of a simple polygon, O(n^2).
+// https://www.geometrictools.com/Documentation/TriangulationByEarClipping.pdf
+
+from "std" import assert, Vec
+from "../core/types" import Vec2, COL32_A_MASK, rsqrtPrecise
+from "list" import DrawList, DrawVert, DRAW_AA_FILL
+
+enum TriangulatorNodeType {
+    Convex
+    Ear
+    Reflex
+}
+
+struct TriangulatorNode {
+    kind: TriangulatorNodeType
+    index: i32
+    pos: Vec2
+    next: *TriangulatorNode
+    prev: *TriangulatorNode
+}
+
+struct TriangulatorNodeSpan {
+    data: **TriangulatorNode
+    size: i32
+}
+
+impl TriangulatorNodeSpan {
+    fn push(self: *TriangulatorNodeSpan, node: *TriangulatorNode) {
+        self.data[self.size as usize] = node
+        self.size += 1
+    }
+
+    fn findEraseUnsorted(self: *TriangulatorNodeSpan, index: i32) {
+        local i = self.size - 1
+        while i >= 0 {
+            if self.data[i as usize].index == index {
+                self.data[i as usize] = self.data[(self.size - 1) as usize]
+                self.size -= 1
+                return
+            }
+            i -= 1
+        }
+    }
+}
+
+/// ImTriangulator. Its scratch buffer holds the nodes and two arrays of pointers to them.
+struct Triangulator {
+    trianglesLeft: i32
+    nodes: *TriangulatorNode
+    ears: TriangulatorNodeSpan
+    reflexes: TriangulatorNodeSpan
+}
+
+fn scratchBufferSize(count: usize) -> usize {
+    return sizeOf(TriangulatorNode) * count + sizeOf(*TriangulatorNode) * count * 2
+}
+
+/// ImTriangleContainsPoint (imgui.cpp).
+fn triangleContainsPoint(a: Vec2, b: Vec2, c: Vec2, p: Vec2) -> bool {
+    local b1 = ((p.x - b.x) * (a.y - b.y) - (p.y - b.y) * (a.x - b.x)) < 0.0
+    local b2 = ((p.x - c.x) * (b.y - c.y) - (p.y - c.y) * (b.x - c.x)) < 0.0
+    local b3 = ((p.x - a.x) * (c.y - a.y) - (p.y - a.y) * (c.x - a.x)) < 0.0
+    return (b1 == b2) && (b2 == b3)
+}
+
+/// ImTriangleIsClockwise.
+fn triangleIsClockwise(a: Vec2, b: Vec2, c: Vec2) -> bool {
+    return ((b.x - a.x) * (c.y - b.y)) - ((c.x - b.x) * (b.y - a.y)) > 0.0
+}
+
+impl Triangulator {
+    /// `count` is at least 3 and `scratch` holds `scratchBufferSize(count)` bytes.
+    fn init(self: *Triangulator, points: []Vec2, scratch: *void) {
+        local count = points.len
+        assert!(scratch != nil && count >= 3)
+        self.trianglesLeft = count as i32 - 2
+        self.nodes = scratch as *TriangulatorNode                                          // count x node
+        local pointers = &self.nodes[count] as *void as **TriangulatorNode
+        self.ears = TriangulatorNodeSpan { data: pointers, size: 0 }                       // count x pointer
+        self.reflexes = TriangulatorNodeSpan { data: &pointers[count], size: 0 }           // count x pointer
+        self.buildNodes(points)
+        self.buildReflexes()
+        self.buildEars()
+    }
+
+    fn buildNodes(self: *Triangulator, points: []Vec2) {
+        local count = points.len
+        for i in 0..count {
+            self.nodes[i] = TriangulatorNode {
+                kind: TriangulatorNodeType.Convex,
+                index: i as i32,
+                pos: points[i],
+                next: &self.nodes[(i + 1) % count],
+                prev: &self.nodes[(i + count - 1) % count],
+            }
+        }
+    }
+
+    fn buildReflexes(self: *Triangulator) {
+        local n1 = self.nodes
+        local i = self.trianglesLeft
+        while i >= 0 {
+            if !triangleIsClockwise(n1.prev.pos, n1.pos, n1.next.pos) {
+                n1.kind = TriangulatorNodeType.Reflex
+                self.reflexes.push(n1)
+            }
+            i -= 1
+            n1 = n1.next
+        }
+    }
+
+    fn buildEars(self: *Triangulator) {
+        local n1 = self.nodes
+        local i = self.trianglesLeft
+        while i >= 0 {
+            if n1.kind == TriangulatorNodeType.Convex
+                && self.isEar(n1.prev.index, n1.index, n1.next.index, n1.prev.pos, n1.pos, n1.next.pos) {
+                n1.kind = TriangulatorNodeType.Ear
+                self.ears.push(n1)
+            }
+            i -= 1
+            n1 = n1.next
+        }
+    }
+
+    /// The indices of the next triangle, in the points.
+    fn getNextTriangle(self: *Triangulator) -> (u32, u32, u32) {
+        if self.ears.size == 0 {
+            self.flipNodeList()
+
+            local node = self.nodes
+            local i = self.trianglesLeft
+            while i >= 0 {
+                node.kind = TriangulatorNodeType.Convex
+                i -= 1
+                node = node.next
+            }
+            self.reflexes.size = 0
+            self.buildReflexes()
+            self.buildEars()
+
+            // Without ears the geometry is degenerate: take the first triangle, as a convex fill would.
+            if self.ears.size == 0 {
+                assert!(self.trianglesLeft > 0)
+                self.ears.data[0] = self.nodes
+                self.ears.size = 1
+            }
+        }
+
+        self.ears.size -= 1
+        local ear = self.ears.data[self.ears.size as usize]
+        local i0 = ear.prev.index as u32
+        local i1 = ear.index as u32
+        local i2 = ear.next.index as u32
+
+        // Unlink.
+        ear.next.prev = ear.prev
+        ear.prev.next = ear.next
+        if ear == self.nodes { self.nodes = ear.next }
+
+        self.reclassifyNode(ear.prev)
+        self.reclassifyNode(ear.next)
+        self.trianglesLeft -= 1
+        return (i0, i1, i2)
+    }
+
+    fn flipNodeList(self: *Triangulator) {
+        local prev = self.nodes
+        local current = self.nodes.next
+        prev.next = prev
+        prev.prev = prev
+        while current != self.nodes {
+            local temp = current.next
+
+            current.next = prev
+            prev.prev = current
+            self.nodes.next = current
+            current.prev = self.nodes
+
+            prev = current
+            current = temp
+        }
+        self.nodes = prev
+    }
+
+    /// A triangle is an ear when no other vertex is inside it; testing the reflex ones is enough.
+    fn isEar(self: *Triangulator, i0: i32, i1: i32, i2: i32, v0: Vec2, v1: Vec2, v2: Vec2) -> bool {
+        for i in 0..self.reflexes.size as usize {
+            local reflex = self.reflexes.data[i]
+            if reflex.index != i0 && reflex.index != i1 && reflex.index != i2 {
+                if triangleContainsPoint(v0, v1, v2, reflex.pos) { return false }
+            }
+        }
+        return true
+    }
+
+    fn reclassifyNode(self: *Triangulator, n1: *TriangulatorNode) {
+        local kind = TriangulatorNodeType.Convex
+        local n0 = n1.prev
+        local n2 = n1.next
+        if !triangleIsClockwise(n0.pos, n1.pos, n2.pos) {
+            kind = TriangulatorNodeType.Reflex
+        } else if self.isEar(n0.index, n1.index, n2.index, n0.pos, n1.pos, n2.pos) {
+            kind = TriangulatorNodeType.Ear
+        }
+
+        // Move the node between the lists when its kind changes.
+        if kind == n1.kind { return }
+        if n1.kind == TriangulatorNodeType.Reflex {
+            self.reflexes.findEraseUnsorted(n1.index)
+        } else if n1.kind == TriangulatorNodeType.Ear {
+            self.ears.findEraseUnsorted(n1.index)
+        }
+        if kind == TriangulatorNodeType.Reflex {
+            self.reflexes.push(n1)
+        } else if kind == TriangulatorNodeType.Ear {
+            self.ears.push(n1)
+        }
+        n1.kind = kind
+    }
+}
+
+/// The temporary buffer of the shared data, grown to at least `size` points.
+fn tempBuffer(list: *DrawList, size: usize) -> *Vec2 {
+    while list.data.tempBuffer.length() < size { list.data.tempBuffer.push(Vec2 {}) }
+    return list.data.tempBuffer.get(0)
+}
+
+export fn addConcavePolyFilled(list: *DrawList, points: []Vec2, col: u32) {
+    local count = points.len
+    if count < 3 || (col & COL32_A_MASK) == 0 { return }
+
+    local uv = list.data.texUvWhitePixel
+    local triangulator = Triangulator {}
+    local scratchSize = (scratchBufferSize(count) + sizeOf(Vec2)) / sizeOf(Vec2)
+    if (list.flags & DRAW_AA_FILL) != 0 {
+        // Anti-aliased fill.
+        local aaSize = list.fringeScale
+        local colTrans = col & ~COL32_A_MASK
+        local idxCount = (count - 2) * 3 + count * 6
+        local vtxCount = count * 2
+        list.primReserve(idxCount, vtxCount)
+
+        // The indices of the fill.
+        local vtxInnerIdx = list.vtxCurrentIdx
+        local vtxOuterIdx = list.vtxCurrentIdx + 1
+
+        triangulator.init(points, tempBuffer(list, scratchSize) as *void)
+        while triangulator.trianglesLeft > 0 {
+            local (a, b, c) = triangulator.getNextTriangle()
+            list.writeTri(vtxInnerIdx + (a << 1), vtxInnerIdx + (b << 1), vtxInnerIdx + (c << 1))
+        }
+
+        // Normals.
+        local normals = tempBuffer(list, count)
+        local i0 = count - 1
+        for i1 in 0..count {
+            local p0 = points[i0]
+            local p1 = points[i1]
+            local dx = p1.x - p0.x
+            local dy = p1.y - p0.y
+            local d2 = dx * dx + dy * dy
+            if d2 > 0.0 {
+                local invLen = rsqrtPrecise(d2)
+                dx *= invLen
+                dy *= invLen
+            }
+            normals[i0] = Vec2 { x: dy, y: -dx }
+            i0 = i1
+        }
+
+        i0 = count - 1
+        for i1 in 0..count {
+            // Average of the normals.
+            local n0 = normals[i0]
+            local n1 = normals[i1]
+            local dmX = (n0.x + n1.x) * 0.5
+            local dmY = (n0.y + n1.y) * 0.5
+            local d2 = dmX * dmX + dmY * dmY   // IM_FIXNORMAL2F
+            if d2 > 0.000001 {
+                local invLen2 = 1.0 / d2
+                if invLen2 > 100.0 { invLen2 = 100.0 }
+                dmX *= invLen2
+                dmY *= invLen2
+            }
+            dmX *= aaSize * 0.5
+            dmY *= aaSize * 0.5
+
+            // Inner and outer vertex. `vtxCurrentIdx` moves once, below.
+            *list.vtxBuffer.get(list.vtxWrite) = DrawVert {
+                pos: Vec2 { x: points[i1].x - dmX, y: points[i1].y - dmY }, uv: uv, col: col }
+            *list.vtxBuffer.get(list.vtxWrite + 1) = DrawVert {
+                pos: Vec2 { x: points[i1].x + dmX, y: points[i1].y + dmY }, uv: uv, col: colTrans }
+            list.vtxWrite += 2
+
+            // The fringe.
+            local a = (i0 as u32) << 1
+            local b = (i1 as u32) << 1
+            list.writeTri(vtxInnerIdx + b, vtxInnerIdx + a, vtxOuterIdx + a)
+            list.writeTri(vtxOuterIdx + a, vtxOuterIdx + b, vtxInnerIdx + b)
+            i0 = i1
+        }
+        list.vtxCurrentIdx += (vtxCount as u16) as u32   // an ImDrawIdx in the original
+    } else {
+        local idxCount = (count - 2) * 3
+        local vtxCount = count
+        list.primReserve(idxCount, vtxCount)
+        for i in 0..vtxCount {
+            *list.vtxBuffer.get(list.vtxWrite) = DrawVert { pos: points[i], uv: uv, col: col }
+            list.vtxWrite += 1
+        }
+        triangulator.init(points, tempBuffer(list, scratchSize) as *void)
+        while triangulator.trianglesLeft > 0 {
+            local (a, b, c) = triangulator.getNextTriangle()
+            list.writeTri(list.vtxCurrentIdx + a, list.vtxCurrentIdx + b, list.vtxCurrentIdx + c)
+        }
+        list.vtxCurrentIdx += (vtxCount as u16) as u32
+    }
+}
+
+#if test
+from "std" import assert
+
+@test fn anArrowIsCutIntoTrianglesOfItsOwnArea() {
+    // A concave polygon of area 6, clockwise on screen.
+    local points: [Vec2; 4] = [Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: 4.0, y: 2.0 }, Vec2 { x: 0.0, y: 4.0 },
+        Vec2 { x: 1.0, y: 2.0 }]
+    local scratch: [u64; 32] = [0; 32]
+    assert!(scratchBufferSize(4) <= 32 * 8)
+    local triangulator = Triangulator {}
+    triangulator.init(points[0..], &scratch[0] as *void)
+    local area: f32 = 0.0
+    while triangulator.trianglesLeft > 0 {
+        local (a, b, c) = triangulator.getNextTriangle()
+        local p = points[a as usize]
+        local q = points[b as usize]
+        local r = points[c as usize]
+        assert!(triangleIsClockwise(p, q, r))
+        area += ((q.x - p.x) * (r.y - p.y) - (r.x - p.x) * (q.y - p.y)) * 0.5
+    }
+    assert!(area == 6.0)
+}
+#endif

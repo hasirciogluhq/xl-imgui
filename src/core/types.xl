@@ -37,12 +37,41 @@ export fn floorF(f: f32) -> f32 {
     return (f >= 0.0 || i as f32 == f) ? i as f32 : (i - 1) as f32
 }
 
-export fn sqrtF(x: f32) -> f32 { return sqrt(x as f64) as f32 }
+// sqrtf, cosf, sinf and acosf. On macOS they are those of the C library, which the parity tests compare with:
+// `std/math` in `f64`, narrowed, rounds some cosines, sines and arc cosines differently. Linux and Windows take
+// `std/math`, as a program there has no C library.
+#if os == "macos"
+@library("System") declare fn sqrtf(x: f32) -> f32
+@library("System") declare fn cosf(x: f32) -> f32
+@library("System") declare fn sinf(x: f32) -> f32
+@library("System") declare fn acosf(x: f32) -> f32
 
-// cosf, sinf and acosf: `std/math` in `f64`, narrowed. The atlas parity test covers the arguments that are used.
+export fn sqrtF(x: f32) -> f32 { return sqrtf(x) }
+export fn cosF(x: f32) -> f32 { return cosf(x) }
+export fn sinF(x: f32) -> f32 { return sinf(x) }
+export fn acosF(x: f32) -> f32 { return acosf(x) }
+#else
+/// sqrtf. `std/math` alone has no answer for zero, a negative number or infinity.
+export fn sqrtF(x: f32) -> f32 {
+    if x > 0.0 && x <= FLT_MAX { return sqrt(x as f64) as f32 }
+    if x < 0.0 { return (x - x) / (x - x) }
+    return x   // zero, infinity or NaN
+}
+
 export fn cosF(x: f32) -> f32 { return cos(x as f64) as f32 }
-export fn sinF(x: f32) -> f32 { return sin(x as f64) as f32 }
+
+/// sinf, which keeps the sign of a zero.
+export fn sinF(x: f32) -> f32 { return x == 0.0 ? x : sin(x as f64) as f32 }
+
 export fn acosF(x: f32) -> f32 { return acos(x as f64) as f32 }
+#endif
+
+/// fabsf.
+export fn absF(x: f32) -> f32 {
+    local copy = x
+    local bits = *(&copy as *void as *u32) & 0x7FFFFFFF
+    return *(&bits as *void as *f32)
+}
 
 /// ImCeil (ceilf), for values that fit an `i32`.
 export fn ceilF(f: f32) -> f32 {

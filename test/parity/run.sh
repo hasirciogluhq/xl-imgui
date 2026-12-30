@@ -13,6 +13,13 @@ xl run test/parity/draw.xl >"$work/draw.txt"
 diff test/parity/draw.golden "$work/draw.txt"
 echo "same: $(wc -l <test/parity/draw.golden | tr -d ' ') lines"
 
+${CXX:-c++} -std=c++17 -O0 -ffp-contract=off -DIMGUI_DISABLE_SSE -Iimgui test/parity/shapes.cpp \
+  imgui/imgui.cpp imgui/imgui_draw.cpp imgui/imgui_tables.cpp imgui/imgui_widgets.cpp -o "$work/shapes"
+"$work/shapes" >test/parity/shapes.golden
+xl run test/parity/shapes.xl >"$work/shapes.txt"
+diff test/parity/shapes.golden "$work/shapes.txt"
+echo "same: $(wc -l <test/parity/shapes.golden | tr -d ' ') lines"
+
 ${CXX:-c++} -std=c++17 -O0 -ffp-contract=off -DIMGUI_DISABLE_SSE -Iimgui test/parity/rectpack.cpp -o "$work/rectpack"
 "$work/rectpack" >test/parity/rectpack.golden
 xl run test/parity/rectpack.xl >"$work/rectpack.txt"

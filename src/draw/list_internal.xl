@@ -1,0 +1,23 @@
+// The small helpers of ImDrawList that are not part of the public API.
+
+from "../core/types" import Vec4, COL32_A_MASK
+from "list" import DRAW_STROKE_MASK
+
+/// _GetStrokePos.
+export fn strokePosition(flags: u32, defaultPos: u32) -> u32 {
+    return (flags & DRAW_STROKE_MASK) != 0 ? flags & DRAW_STROKE_MASK : defaultPos
+}
+
+/// memcmp of two clip rectangles: -0 differs from 0.
+export fn sameRectBits(a: *Vec4, b: *Vec4) -> bool {
+    local x = a as *void as *u32
+    local y = b as *void as *u32
+    return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3]
+}
+
+/// ImAlphaMultiply, for `mul` from 0 to less than 1.
+export fn alphaMultiply(col: u32, mul: f32) -> u32 {
+    local a = (col & COL32_A_MASK) >> 24
+    a = (a as f32 * mul) as u32
+    return (col & ~COL32_A_MASK) | (a << 24)
+}

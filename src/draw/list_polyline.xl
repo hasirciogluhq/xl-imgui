@@ -1,0 +1,569 @@
+// The strokes of ImDrawList: _SelectLineTexture, _AddPolyline and the lines. `addPolyline` is _AddPolyline, and
+// `addLineRaw` is _AddLine, which does not apply the legacy half pixel.
+
+from "std" import assert, Vec
+from "../core/types" import Vec2, COL32_A_MASK, minF, maxF, isTruncated, sqrtF, rsqrtPrecise
+from "list" import DrawList, DrawVert, DRAW_CLOSED, DRAW_JOIN_MITER, DRAW_CAP_SQUARE, DRAW_AA_LINES,
+    DRAW_AA_LINE_ENDS, DRAW_STROKE_INSIDE, DRAW_STROKE_CENTER, DRAW_STROKE_CENTER_BIASED, DRAW_STROKE_OUTSIDE,
+    DRAW_STROKE_LEGACY, DRAW_STROKE_MASK, DRAW_INVALID_MASK
+from "list_internal" import strokePosition, alphaMultiply
+from "font_internal" import TEX_LINES_WIDTH_MAX, TEX_LINES_DETAILED_WIDTH, TEX_LINES_SAMPLE_COUNT
+
+export const POLYLINE_MITER_ANGLE_LIMIT: f32 = -0.9999619
+export const POLYLINE_MITER_LIMIT: f32 = 4.0
+
+/// _CalculateCenterBiasedOffset: the outside offset of `DRAW_STROKE_CENTER_BIASED`, which leaves one side of the line
+/// on a pixel boundary.
+export fn calculateCenterBiasedOffset(list: *DrawList, thickness: f32) -> f32 {
+    local screenThickness = thickness * list.invFringeScale
+    local sThickness = screenThickness as i32
+    local whole = (sThickness / 2) as f32
+    local odd = (sThickness & 1) as f32 * (screenThickness - sThickness as f32)
+    return (whole + odd) * list.fringeScale
+}
+
+/// _SelectLineTexture: the UVs of the two sides of a line and its fringe. `screenThickness` is at least 1.
+export fn selectLineTexture(list: *DrawList, screenThickness: f32, flags: u32) -> (Vec2, Vec2, f32) {
+    local uv0 = list.data.texUvWhitePixel
+    local uv1 = list.data.texUvWhitePixel
+    local fringe: f32 = 0.0   // without anti-aliasing: the opaque pixel and no fringe
+    if (flags & DRAW_AA_LINES) != 0 {
+        // Thin lines use textures with more samples, so that a change of texture is less visible.
+        local textureIdx: i32 = 0
+        if screenThickness <= TEX_LINES_DETAILED_WIDTH as f32 {
+            local sample = ((screenThickness - 1.0) * TEX_LINES_SAMPLE_COUNT as f32 + 0.5) as i32
+            textureIdx = sample + (TEX_LINES_WIDTH_MAX + 1)
+        } else if screenThickness < TEX_LINES_WIDTH_MAX as f32 - 1.5 {
+            textureIdx = (screenThickness + 0.5) as i32
+        } else {
+            textureIdx = TEX_LINES_WIDTH_MAX - 1   // large values, and infinity or NaN
+        }
+        local texUvs = list.data.texUvLines[textureIdx as usize]
+        uv0 = Vec2 { x: texUvs.x, y: texUvs.z }
+        uv1 = Vec2 { x: texUvs.y, y: texUvs.z }
+        fringe = list.fringeScale * screenThickness * texUvs.w   // texUvs.w is 1 / thickness
+    }
+    return (uv0, uv1, fringe)
+}
+
+/// _AddPolyline. `maxInnerOffset` limits the inner side, for the convex shapes a thick stroke would fill.
+export fn addPolyline(list: *DrawList, points: []Vec2, col: u32, thickness: f32, flags: u32, maxInnerOffset: f32) {
+    local count = points.len
+    if count < 2 || (col & COL32_A_MASK) == 0 { return }
+
+    local screenThickness = thickness * list.invFringeScale
+    if screenThickness < 1.0 {
+        if screenThickness < 1.0 / 255.0 { return }
+        col = alphaMultiply(col, screenThickness)
+        screenThickness = 1.0
+        thickness = list.fringeScale
+    }
+
+    flags |= list.flags
+    assert!((flags & DRAW_INVALID_MASK) == 0, "Incorrect parameter. Did you swap 'thickness' and 'flags'?")
+
+    // Normals in the first `count` entries of the temporary buffer, squared segment lengths after them.
+    while list.data.tempBuffer.length() < count * 2 { list.data.tempBuffer.push(Vec2 {}) }
+    local normals: *Vec2 = list.data.tempBuffer.get(0)
+    local sqrLengths = &normals[count] as *void as *f32
+
+    for i in 0..count - 1 {
+        local dx = points[i + 1].x - points[i].x
+        local dy = points[i + 1].y - points[i].y
+        local d2 = dx * dx + dy * dy
+        local invLen: f32 = (d2 > 0.0) ? rsqrtPrecise(d2) : 0.0
+        normals[i] = Vec2 { x: -dy * invLen, y: dx * invLen }
+        sqrLengths[i] = d2
+    }
+    if (flags & DRAW_CLOSED) != 0 {
+        local dx = points[0].x - points[count - 1].x
+        local dy = points[0].y - points[count - 1].y
+        local d2 = dx * dx + dy * dy
+        local invLen: f32 = (d2 > 0.0) ? rsqrtPrecise(d2) : 0.0
+        normals[count - 1] = Vec2 { x: -dy * invLen, y: dx * invLen }
+        sqrLengths[count - 1] = d2
+    } else {
+        normals[count - 1] = normals[count - 2]
+        sqrLengths[count - 1] = 0.0
+    }
+
+    local (uv0, uv1, fringe) = selectLineTexture(list, screenThickness, flags)
+
+    local colTrans = col & ~COL32_A_MASK
+
+    local strokePos = strokePosition(flags, DRAW_STROKE_CENTER)
+    if strokePos == DRAW_STROKE_LEGACY { flags = (flags | DRAW_JOIN_MITER) & ~DRAW_AA_LINE_ENDS }
+
+    local closed = (flags & DRAW_CLOSED) != 0
+    local mitersOnly = (flags & DRAW_JOIN_MITER) != 0
+    local miterDistanceLimitSqr = POLYLINE_MITER_LIMIT * POLYLINE_MITER_LIMIT
+
+    local thickness0 = (thickness + fringe) * 0.5   // center, or legacy
+    if strokePos == DRAW_STROKE_OUTSIDE {
+        thickness0 = thickness + fringe * 0.5
+    } else if strokePos == DRAW_STROKE_CENTER_BIASED {
+        thickness0 = calculateCenterBiasedOffset(list, thickness) + fringe * 0.5
+    } else if strokePos == DRAW_STROKE_INSIDE {
+        thickness0 = fringe * 0.5
+    }
+    local thickness1 = (thickness + fringe) - thickness0
+
+    local idxCount: usize = 0
+    local vtxCount: usize = 0
+    local maxVertsPerPoint: usize = mitersOnly ? 2 : 4
+    local maxTrisPerPoint: usize = mitersOnly ? 2 : 5
+    if closed {
+        vtxCount = count * maxVertsPerPoint + 2                            // body, closing
+        idxCount = (count * maxTrisPerPoint + 2) * 3
+    } else {
+        vtxCount = (count - 2) * maxVertsPerPoint + (4 * 2)                // body, caps
+        idxCount = ((count - 2) * maxTrisPerPoint + 2 + (2 * 2)) * 3       // body, last segment, caps
+    }
+    list.primReserve(idxCount, vtxCount)
+
+    // The points that use uv2 are on the path: its place in the texture follows from the stroke offsets.
+    local ratio = thickness0 / (thickness0 + thickness1)
+    local uv2 = Vec2 { x: uv0.x + (uv1.x - uv0.x) * ratio, y: uv0.y }
+
+    // Clamp the inner offset and adjust the texture coordinates to match.
+    if thickness1 > maxInnerOffset {
+        thickness1 = maxInnerOffset
+        local s = (thickness0 + thickness1) / (thickness + fringe)
+        local du = uv1.x - uv0.x
+        uv1.x = uv0.x + du * s
+    }
+
+    local halfAa = list.fringeScale * 0.5   // of the end caps, whose anti-aliasing does not use the texture
+    local useAaEnds = (flags & (DRAW_AA_LINES | DRAW_AA_LINE_ENDS)) == (DRAW_AA_LINES | DRAW_AA_LINE_ENDS)
+
+    local firstVtxOffset = list.vtxWrite
+    local baseIdx = list.vtxCurrentIdx
+
+    local p1 = Vec2 {}
+    local n1 = Vec2 {}
+    local lenSqr1: f32 = 0.0
+
+    local pointIdx: usize = 0
+    local pointEnd = count
+    if !closed {
+        // Start cap.
+        pointIdx += 1
+        pointEnd -= 1
+        p1 = points[0]
+        n1 = normals[0]
+        lenSqr1 = sqrLengths[0]
+
+        local dir = Vec2 { x: n1.y, y: -n1.x }
+        if (flags & DRAW_CAP_SQUARE) != 0 {
+            p1.x -= dir.x * thickness * 0.5
+            p1.y -= dir.y * thickness * 0.5
+        }
+
+        if !useAaEnds {
+            baseIdx = list.vtxCurrentIdx
+            list.writeVtx(p1.x - n1.x * thickness0, p1.y - n1.y * thickness0, uv0, col)
+            list.writeVtx(p1.x + n1.x * thickness1, p1.y + n1.y * thickness1, uv1, col)
+        } else {
+            local pa = Vec2 { x: p1.x - dir.x * halfAa, y: p1.y - dir.y * halfAa }
+            local pb = Vec2 { x: p1.x + dir.x * halfAa, y: p1.y + dir.y * halfAa }
+
+            baseIdx = list.vtxCurrentIdx
+            list.writeVtx(pa.x - n1.x * thickness0, pa.y - n1.y * thickness0, uv0, colTrans)
+            list.writeVtx(pa.x + n1.x * thickness1, pa.y + n1.y * thickness1, uv1, colTrans)
+
+            local nextBaseIdx = list.vtxCurrentIdx
+            list.writeVtx(pb.x - n1.x * thickness0, pb.y - n1.y * thickness0, uv0, col)
+            list.writeVtx(pb.x + n1.x * thickness1, pb.y + n1.y * thickness1, uv1, col)
+
+            // AA cap.
+            list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+            list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+            baseIdx = nextBaseIdx
+        }
+    } else {
+        // Wrap around segment.
+        p1 = points[count - 1]
+        n1 = normals[count - 1]
+        lenSqr1 = sqrLengths[count - 1]
+
+        // Filled at the end.
+        baseIdx = list.vtxCurrentIdx
+        list.writeVtx(0.0, 0.0, uv0, col)
+        list.writeVtx(0.0, 0.0, uv1, col)
+    }
+
+    if mitersOnly {
+        while pointIdx < pointEnd {
+            local n0 = n1
+            p1 = points[pointIdx]
+            n1 = normals[pointIdx]
+
+            // theta is the angle between two segments.
+            local cosTheta = n0.x * n1.x + n0.y * n1.y
+
+            // https://www.angusj.com/clipper2/Docs/Trigonometry.htm
+            local cosThetaClamped = maxF(POLYLINE_MITER_ANGLE_LIMIT, cosTheta)   // no division by 0
+            local miterScaleFactor = minF(1000.0, 1.0 / (1.0 + cosThetaClamped))
+            local miterOffsetX = (n0.x + n1.x) * miterScaleFactor
+            local miterOffsetY = (n0.y + n1.y) * miterScaleFactor
+
+            // Miter. The index is an ImDrawIdx in the original, so it is cut to 16 bits.
+            local nextBaseIdx = (list.vtxCurrentIdx as u16) as u32
+            list.writeVtx(p1.x - miterOffsetX * thickness0, p1.y - miterOffsetY * thickness0, uv0, col)   // 2
+            list.writeVtx(p1.x + miterOffsetX * thickness1, p1.y + miterOffsetY * thickness1, uv1, col)   // 3
+
+            // Connect the previous point to the next.
+            list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+            list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+
+            baseIdx = nextBaseIdx
+            pointIdx += 1
+        }
+    } else {
+        while pointIdx < pointEnd {
+            local n0 = n1
+            local lenSqr0 = lenSqr1
+            p1 = points[pointIdx]
+            n1 = normals[pointIdx]
+            lenSqr1 = sqrLengths[pointIdx]
+
+            local cosTheta = n0.x * n1.x + n0.y * n1.y
+            local sinTheta = n0.y * n1.x - n0.x * n1.y
+
+            local cosThetaClamped = maxF(POLYLINE_MITER_ANGLE_LIMIT, cosTheta)
+            local miterScaleFactor = minF(1000.0, 1.0 / (1.0 + cosThetaClamped))
+            local miterOffsetX = (n0.x + n1.x) * miterScaleFactor
+            local miterOffsetY = (n0.y + n1.y) * miterScaleFactor
+
+            local miterDistanceSqr = miterOffsetX * miterOffsetX + miterOffsetY * miterOffsetY
+
+            if miterDistanceSqr > miterDistanceLimitSqr {
+                // Clipped bevel. Limit the inner miter offset, so that it does not overshoot.
+                local refThickness = (sinTheta < 0.0) ? thickness1 : thickness0
+                local refThicknessSqr = refThickness * refThickness
+                local limitSqr = maxF(maxF(lenSqr0, lenSqr1), refThicknessSqr)
+                local refMiterDistSqr = miterDistanceSqr * refThicknessSqr
+                if refMiterDistSqr > limitSqr {
+                    local scale = sqrtF(limitSqr / refMiterDistSqr)
+                    miterOffsetX *= scale
+                    miterOffsetY *= scale
+                }
+
+                local bnX = n0.x + n1.x
+                local bnY = n0.y + n1.y
+                local d2 = bnX * bnX + bnY * bnY
+                if d2 > 0.0 {
+                    // ImRsqrt: the same as ImRsqrtPrecise without SSE.
+                    local invLen = rsqrtPrecise(d2)
+                    bnX *= invLen
+                    bnY *= invLen
+                }
+
+                local sideOffset = ((n0.x * bnX + n0.y * bnY) - 1.0) / (n0.y * bnX - n0.x * bnY)
+                local sdX = bnY * sideOffset
+                local sdY = -bnX * sideOffset
+
+                // Bevel.
+                if sinTheta < 0.0 {
+                    list.writeVtx(p1.x - (bnX + sdX) * thickness0, p1.y - (bnY + sdY) * thickness0, uv0, col)   // 2
+                    list.writeVtx(p1.x, p1.y, uv2, col)                                                         // 3
+                    local nextBaseIdx = (list.vtxCurrentIdx as u16) as u32
+                    list.writeVtx(p1.x - (bnX - sdX) * thickness0, p1.y - (bnY - sdY) * thickness0, uv0, col)   // 4
+                    list.writeVtx(p1.x + miterOffsetX * thickness1, p1.y + miterOffsetY * thickness1, uv1, col) // 5
+
+                    // Connect the previous point to the next.
+                    list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 5)
+                    list.writeTri(baseIdx + 0, baseIdx + 5, baseIdx + 1)
+                    // Bevel.
+                    list.writeTri(baseIdx + 3, baseIdx + 5, baseIdx + 2)
+                    list.writeTri(baseIdx + 3, baseIdx + 2, baseIdx + 4)
+                    list.writeTri(baseIdx + 3, baseIdx + 4, baseIdx + 5)
+                    baseIdx = nextBaseIdx
+                } else {
+                    list.writeVtx(p1.x + (bnX + sdX) * thickness1, p1.y + (bnY + sdY) * thickness1, uv1, col)   // 2
+                    list.writeVtx(p1.x, p1.y, uv2, col)                                                         // 3
+                    local nextBaseIdx = (list.vtxCurrentIdx as u16) as u32
+                    list.writeVtx(p1.x - miterOffsetX * thickness0, p1.y - miterOffsetY * thickness0, uv0, col) // 4
+                    list.writeVtx(p1.x + (bnX - sdX) * thickness1, p1.y + (bnY - sdY) * thickness1, uv1, col)   // 5
+
+                    // Connect the previous point to the next.
+                    list.writeTri(baseIdx + 0, baseIdx + 4, baseIdx + 2)
+                    list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 1)
+                    // Bevel.
+                    list.writeTri(baseIdx + 3, baseIdx + 2, baseIdx + 4)
+                    list.writeTri(baseIdx + 3, baseIdx + 4, baseIdx + 5)
+                    list.writeTri(baseIdx + 3, baseIdx + 5, baseIdx + 2)
+                    baseIdx = nextBaseIdx
+                }
+            } else {
+                // Miter.
+                local nextBaseIdx = (list.vtxCurrentIdx as u16) as u32
+                list.writeVtx(p1.x - miterOffsetX * thickness0, p1.y - miterOffsetY * thickness0, uv0, col)   // 2
+                list.writeVtx(p1.x + miterOffsetX * thickness1, p1.y + miterOffsetY * thickness1, uv1, col)   // 3
+
+                list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+                list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+                baseIdx = nextBaseIdx
+            }
+
+            pointIdx += 1
+        }
+    }
+
+    if !closed {
+        // End cap.
+        p1 = points[count - 1]
+        n1 = normals[count - 1]
+
+        local dir = Vec2 { x: n1.y, y: -n1.x }
+        if (flags & DRAW_CAP_SQUARE) != 0 {
+            p1.x += dir.x * thickness * 0.5
+            p1.y += dir.y * thickness * 0.5
+        }
+
+        if !useAaEnds {
+            list.writeVtx(p1.x - n1.x * thickness0, p1.y - n1.y * thickness0, uv0, col)
+            list.writeVtx(p1.x + n1.x * thickness1, p1.y + n1.y * thickness1, uv1, col)
+
+            // Connect.
+            list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+            list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+        } else {
+            local pa = Vec2 { x: p1.x - dir.x * halfAa, y: p1.y - dir.y * halfAa }
+            local pb = Vec2 { x: p1.x + dir.x * halfAa, y: p1.y + dir.y * halfAa }
+
+            local nextBaseIdx = list.vtxCurrentIdx
+            list.writeVtx(pa.x - n1.x * thickness0, pa.y - n1.y * thickness0, uv0, col)
+            list.writeVtx(pa.x + n1.x * thickness1, pa.y + n1.y * thickness1, uv1, col)
+
+            list.writeVtx(pb.x - n1.x * thickness0, pb.y - n1.y * thickness0, uv0, colTrans)
+            list.writeVtx(pb.x + n1.x * thickness1, pb.y + n1.y * thickness1, uv1, colTrans)
+
+            // Connect.
+            list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+            list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+            baseIdx = nextBaseIdx
+
+            // AA cap.
+            list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+            list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+        }
+    } else {
+        // Connect the path.
+        local from0 = (list.cmdHeader.vtxOffset + baseIdx + 0) as usize
+        local from1 = (list.cmdHeader.vtxOffset + baseIdx + 1) as usize
+        *list.vtxBuffer.get(firstVtxOffset + 0) = *list.vtxBuffer.get(from0)
+        *list.vtxBuffer.get(firstVtxOffset + 1) = *list.vtxBuffer.get(from1)
+    }
+
+    // Give back the unused memory.
+    list.primUnreserve(list.idxBuffer.length() - list.idxWrite, list.vtxBuffer.length() - list.vtxWrite)
+}
+
+/// _AddLine.
+export fn addLineRaw(list: *DrawList, p1: Vec2, p2: Vec2, col: u32, thickness: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    local screenThickness = thickness * list.invFringeScale
+    if screenThickness < 1.0 {
+        if screenThickness < 1.0 / 255.0 { return }
+        col = alphaMultiply(col, screenThickness)
+        screenThickness = 1.0
+        thickness = list.fringeScale
+    }
+
+    flags |= list.flags
+    local (uv0, uv1, fringe) = selectLineTexture(list, screenThickness, flags)
+
+    local dirX = p2.x - p1.x
+    local dirY = p2.y - p1.y
+    local d2 = dirX * dirX + dirY * dirY
+    local invLen: f32 = (d2 > 0.0) ? rsqrtPrecise(d2) : 0.0
+    dirX *= invLen
+    dirY *= invLen
+    local normX = -dirY
+    local normY = dirX
+
+    local colTrans = col & ~COL32_A_MASK
+
+    local strokePos = strokePosition(flags, DRAW_STROKE_CENTER)
+    if strokePos == DRAW_STROKE_LEGACY { flags = (flags | DRAW_JOIN_MITER) & ~DRAW_AA_LINE_ENDS }
+
+    local thickness0 = (thickness + fringe) * 0.5   // center, or legacy
+    if strokePos == DRAW_STROKE_OUTSIDE {
+        thickness0 = thickness + fringe * 0.5
+    } else if strokePos == DRAW_STROKE_CENTER_BIASED {
+        thickness0 = calculateCenterBiasedOffset(list, thickness) + fringe * 0.5
+    } else if strokePos == DRAW_STROKE_INSIDE {
+        thickness0 = fringe * 0.5
+    }
+    local thickness1 = (thickness + fringe) - thickness0
+
+    local halfAa = list.fringeScale * 0.5   // of the end caps, whose anti-aliasing does not use the texture
+    local useAaEnds = (flags & (DRAW_AA_LINES | DRAW_AA_LINE_ENDS)) == (DRAW_AA_LINES | DRAW_AA_LINE_ENDS)
+
+    if !useAaEnds {
+        list.primReserve(2 * 3, 4)
+    } else {
+        list.primReserve(6 * 3, 8)
+    }
+
+    local baseIdx = list.vtxCurrentIdx
+
+    local p1X = p1.x
+    local p1Y = p1.y
+    local p2X = p2.x
+    local p2Y = p2.y
+    if (flags & DRAW_CAP_SQUARE) != 0 {
+        local halfThickness = thickness * 0.5
+        p1X -= dirX * halfThickness
+        p1Y -= dirY * halfThickness
+        p2X += dirX * halfThickness
+        p2Y += dirY * halfThickness
+    }
+
+    // Start cap.
+    if !useAaEnds {
+        list.writeVtx(p1X - normX * thickness0, p1Y - normY * thickness0, uv0, col)
+        list.writeVtx(p1X + normX * thickness1, p1Y + normY * thickness1, uv1, col)
+        list.writeVtx(p2X - normX * thickness0, p2Y - normY * thickness0, uv0, col)
+        list.writeVtx(p2X + normX * thickness1, p2Y + normY * thickness1, uv1, col)
+
+        // Connect.
+        list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+        list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+    } else {
+        // Start.
+        local paX = p1X - dirX * halfAa
+        local paY = p1Y - dirY * halfAa
+        local pbX = p1X + dirX * halfAa
+        local pbY = p1Y + dirY * halfAa
+
+        list.writeVtx(paX - normX * thickness0, paY - normY * thickness0, uv0, colTrans)
+        list.writeVtx(paX + normX * thickness1, paY + normY * thickness1, uv1, colTrans)
+
+        local nextBaseIdx = list.vtxCurrentIdx
+        list.writeVtx(pbX - normX * thickness0, pbY - normY * thickness0, uv0, col)
+        list.writeVtx(pbX + normX * thickness1, pbY + normY * thickness1, uv1, col)
+
+        // AA cap.
+        list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+        list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+        baseIdx = nextBaseIdx
+
+        // End.
+        paX = p2X - dirX * halfAa
+        paY = p2Y - dirY * halfAa
+        pbX = p2X + dirX * halfAa
+        pbY = p2Y + dirY * halfAa
+
+        nextBaseIdx = list.vtxCurrentIdx
+        list.writeVtx(paX - normX * thickness0, paY - normY * thickness0, uv0, col)
+        list.writeVtx(paX + normX * thickness1, paY + normY * thickness1, uv1, col)
+        list.writeVtx(pbX - normX * thickness0, pbY - normY * thickness0, uv0, colTrans)
+        list.writeVtx(pbX + normX * thickness1, pbY + normY * thickness1, uv1, colTrans)
+
+        // Connect.
+        list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+        list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+        baseIdx = nextBaseIdx
+
+        // AA cap.
+        list.writeTri(baseIdx + 0, baseIdx + 2, baseIdx + 3)
+        list.writeTri(baseIdx + 0, baseIdx + 3, baseIdx + 1)
+    }
+}
+
+/// AddLine.
+export fn addLine(list: *DrawList, p1: Vec2, p2: Vec2, col: u32, thickness: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    flags |= list.flags
+    if strokePosition(flags, DRAW_STROKE_CENTER) == DRAW_STROKE_LEGACY {
+        addLineRaw(list, Vec2 { x: p1.x + 0.5, y: p1.y + 0.5 }, Vec2 { x: p2.x + 0.5, y: p2.y + 0.5 }, col,
+            thickness, flags)
+        return
+    }
+
+    addLineRaw(list, p1, p2, col, thickness, flags)
+}
+
+/// AddLineH.
+export fn addLineH(list: *DrawList, minX: f32, maxX: f32, y: f32, col: u32, thickness: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    flags |= list.flags
+    local strokePos = strokePosition(flags, DRAW_STROKE_INSIDE)
+    if strokePos == DRAW_STROKE_LEGACY {
+        addLineRaw(list, Vec2 { x: minX + 0.5, y: y + 0.5 }, Vec2 { x: maxX + 0.5, y: y + 0.5 }, col, thickness,
+            flags)
+        return
+    }
+
+    local topY = y   // inside
+    if strokePos == DRAW_STROKE_CENTER {
+        topY -= thickness * 0.5
+    } else if strokePos == DRAW_STROKE_CENTER_BIASED {
+        topY -= calculateCenterBiasedOffset(list, thickness)
+    } else if strokePos == DRAW_STROKE_OUTSIDE {
+        topY -= thickness
+    }
+
+    local truncated = isTruncated(minX) && isTruncated(maxX) && isTruncated(topY) && isTruncated(thickness)
+    if list.fringeScaleIsInteger && truncated && (flags & DRAW_CAP_SQUARE) == 0 {
+        if thickness < list.fringeScale {
+            if thickness < (1.0 / 255.0) * list.fringeScale { return }
+            col = alphaMultiply(col, thickness * list.invFringeScale)
+            thickness = list.fringeScale
+        }
+
+        // Aligned to pixels: a rectangle is enough.
+        list.primReserve(6, 4)
+        list.primRect(Vec2 { x: minX, y: topY }, Vec2 { x: maxX, y: topY + thickness }, col)
+    } else {
+        // The stroke position is decided here, as the default of a polyline differs.
+        flags = (flags & ~DRAW_STROKE_MASK) | strokePos
+
+        // A line needs fewer triangles than an anti-aliased rectangle.
+        addLineRaw(list, Vec2 { x: minX, y: y }, Vec2 { x: maxX, y: y }, col, thickness, flags)
+    }
+}
+
+/// AddLineV.
+export fn addLineV(list: *DrawList, x: f32, minY: f32, maxY: f32, col: u32, thickness: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    flags |= list.flags
+    local strokePos = strokePosition(flags, DRAW_STROKE_INSIDE)
+    if strokePos == DRAW_STROKE_LEGACY {
+        addLineRaw(list, Vec2 { x: x + 0.5, y: minY + 0.5 }, Vec2 { x: x + 0.5, y: maxY + 0.5 }, col, thickness,
+            flags)
+        return
+    }
+
+    local leftX = x   // inside
+    if strokePos == DRAW_STROKE_CENTER {
+        leftX -= thickness * 0.5
+    } else if strokePos == DRAW_STROKE_CENTER_BIASED {
+        leftX -= calculateCenterBiasedOffset(list, thickness)
+    } else if strokePos == DRAW_STROKE_OUTSIDE {
+        leftX -= thickness
+    }
+
+    local truncated = isTruncated(leftX) && isTruncated(minY) && isTruncated(maxY) && isTruncated(thickness)
+    if list.fringeScaleIsInteger && truncated && (flags & DRAW_CAP_SQUARE) == 0 {
+        if thickness < list.fringeScale {
+            if thickness < (1.0 / 255.0) * list.fringeScale { return }
+            col = alphaMultiply(col, thickness * list.invFringeScale)
+            thickness = list.fringeScale
+        }
+
+        list.primReserve(6, 4)
+        list.primRect(Vec2 { x: leftX, y: minY }, Vec2 { x: leftX + thickness, y: maxY }, col)
+    } else {
+        flags = (flags & ~DRAW_STROKE_MASK) | strokePos
+
+        // From bottom to top, so that the inside stroke grows to the right.
+        addLineRaw(list, Vec2 { x: x, y: maxY }, Vec2 { x: x, y: minY }, col, thickness, flags)
+    }
+}

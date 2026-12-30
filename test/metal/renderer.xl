@@ -99,12 +99,20 @@ fn setTexel(tex: *TextureData, x: i32, y: i32, r: u8, g: u8, b: u8) {
     *((p as usize + 3) as *u8) = 255
 }
 
+/// Empties the draw data and sets the fields that `clear` zeroes.
+fn newFrameData(data: *DrawData, platformIo: *PlatformIO) {
+    data.clear()
+    data.displaySize = vec2(SIZE as f32, SIZE as f32)
+    data.framebufferScale = vec2(1.0, 1.0)
+    data.textures = &platformIo.textures
+}
+
 /// Starts a list over the whole target, textured with `tex`.
-fn begin(list: *DrawList, data: *DrawData, tex: *TextureData) {
+fn begin(list: *DrawList, data: *DrawData, platformIo: *PlatformIO, tex: *TextureData) {
     list.resetForNewFrame()
     list.pushTexture(tex.texRef())
     list.pushClipRect(vec2(0.0, 0.0), vec2(SIZE as f32, SIZE as f32))
-    data.clear()
+    newFrameData(data, platformIo)
 }
 
 @entry fn main() -> i32 {
@@ -140,12 +148,10 @@ fn begin(list: *DrawList, data: *DrawData, tex: *TextureData) {
     defer delete list
     local data = new DrawData()
     defer delete data
-    data.displaySize = vec2(SIZE as f32, SIZE as f32)
-    data.textures = &platformIo.textures
 
     // Creation, both samplers and the reset of the render state. An image stretched over 64 pixels blends the two
     // texels in the middle with the linear sampler only.
-    begin(list, data, tex)
+    begin(list, data, platformIo, tex)
     list.addImage(tex.texRef(), vec2(0.0, 0.0), vec2(64.0, 16.0), vec2(0.0, 0.0), vec2(1.0, 1.0))
     list.addCallback(platformIo.drawCallbackSetSamplerNearest)
     list.addImage(tex.texRef(), vec2(0.0, 16.0), vec2(64.0, 32.0), vec2(0.0, 0.0), vec2(1.0, 1.0))
@@ -167,7 +173,7 @@ fn begin(list: *DrawList, data: *DrawData, tex: *TextureData) {
     setTexel(tex, 0, 0, 0, 0, 255)
     tex.updates.push(TextureRect { x: 0, y: 0, w: 1, h: 1 })
     tex.setStatus(TextureStatus.WantUpdates)
-    begin(list, data, tex)
+    begin(list, data, platformIo, tex)
     list.addRectFilled(vec2(0.0, 0.0), vec2(64.0, 64.0), col32(255, 255, 255, 255))
     data.addDrawList(list)
     draw(renderer, device, queue, target, data, 1)
@@ -180,7 +186,7 @@ fn begin(list: *DrawList, data: *DrawData, tex: *TextureData) {
     check("pipelines cached", renderer.pipelines.length() as u32, 2)
 
     // More than 64K vertices with 16-bit indices: the last rectangle needs VtxOffset.
-    begin(list, data, tex)
+    begin(list, data, platformIo, tex)
     for _ in 0..17000 { list.addRectFilled(vec2(0.0, 0.0), vec2(8.0, 8.0), col32(255, 255, 255, 255)) }
     list.addRectFilled(vec2(32.0, 32.0), vec2(48.0, 48.0), col32(255, 255, 255, 255))
     data.addDrawList(list)
@@ -195,7 +201,7 @@ fn begin(list: *DrawList, data: *DrawData, tex: *TextureData) {
     tex.setStatus(TextureStatus.WantDestroy)
     tex.unusedFrames = 1
     list.resetForNewFrame()
-    data.clear()
+    newFrameData(data, platformIo)
     list.addCallback(onDraw)
     data.addDrawList(list)
     draw(renderer, device, queue, target, data, 1)

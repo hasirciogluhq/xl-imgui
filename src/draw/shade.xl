@@ -1,0 +1,54 @@
+// The ShadeVerts helpers of imgui_draw.cpp: they change vertices that are already in a list, from `startIdx` to before
+// `endIdx`.
+
+from "std" import assert, Vec
+from "../core/types" import Vec2, COL32_A_MASK, minF, maxF, clampF
+from "list" import DrawList
+
+/// ShadeVertsLinearColorGradientKeepAlpha: a gradient from `col0` at `p0` to `col1` at `p1`. The alpha stays.
+export fn shadeVertsLinearColorGradientKeepAlpha(list: *DrawList, startIdx: usize, endIdx: usize, p0: Vec2, p1: Vec2,
+    col0: u32, col1: u32) {
+    local extent = Vec2 { x: p1.x - p0.x, y: p1.y - p0.y }
+    local invLength2 = 1.0 / ((extent.x * extent.x) + (extent.y * extent.y))
+    local r0 = (col0 & 0xFF) as i32
+    local g0 = ((col0 >> 8) & 0xFF) as i32
+    local b0 = ((col0 >> 16) & 0xFF) as i32
+    local deltaR = (col1 & 0xFF) as i32 - r0
+    local deltaG = ((col1 >> 8) & 0xFF) as i32 - g0
+    local deltaB = ((col1 >> 16) & 0xFF) as i32 - b0
+    for i in startIdx..endIdx {
+        local vert = list.vtxBuffer.get(i)
+        local d = (vert.pos.x - p0.x) * extent.x + (vert.pos.y - p0.y) * extent.y
+        local t = clampF(d * invLength2, 0.0, 1.0)
+        local r = (r0 as f32 + deltaR as f32 * t) as i32
+        local g = (g0 as f32 + deltaG as f32 * t) as i32
+        local b = (b0 as f32 + deltaB as f32 * t) as i32
+        vert.col = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | (vert.col & COL32_A_MASK)
+    }
+}
+
+/// ShadeVertsLinearUV: spreads the UVs over the rectangle from `a` to `b`.
+export fn shadeVertsLinearUv(list: *DrawList, startIdx: usize, endIdx: usize, a: Vec2, b: Vec2, uvA: Vec2, uvB: Vec2,
+    clamp: bool) {
+    local size = Vec2 { x: b.x - a.x, y: b.y - a.y }
+    local uvSize = Vec2 { x: uvB.x - uvA.x, y: uvB.y - uvA.y }
+    local scale = Vec2 { x: size.x != 0.0 ? (uvSize.x / size.x) : 0.0, y: size.y != 0.0 ? (uvSize.y / size.y) : 0.0 }
+
+    local min = Vec2 { x: minF(uvA.x, uvB.x), y: minF(uvA.y, uvB.y) }
+    local max = Vec2 { x: maxF(uvA.x, uvB.x), y: maxF(uvA.y, uvB.y) }
+    for i in startIdx..endIdx {
+        local vertex = list.vtxBuffer.get(i)
+        local uv = Vec2 { x: uvA.x + (vertex.pos.x - a.x) * scale.x, y: uvA.y + (vertex.pos.y - a.y) * scale.y }
+        vertex.uv = clamp ? Vec2 { x: clampF(uv.x, min.x, max.x), y: clampF(uv.y, min.y, max.y) } : uv
+    }
+}
+
+/// ShadeVertsTransformPos: rotates around `pivotIn` and moves the pivot to `pivotOut`.
+export fn shadeVertsTransformPos(list: *DrawList, startIdx: usize, endIdx: usize, pivotIn: Vec2, cosA: f32,
+    sinA: f32, pivotOut: Vec2) {
+    for i in startIdx..endIdx {
+        local vertex = list.vtxBuffer.get(i)
+        local v = Vec2 { x: vertex.pos.x - pivotIn.x, y: vertex.pos.y - pivotIn.y }
+        vertex.pos = Vec2 { x: v.x * cosA - v.y * sinA + pivotOut.x, y: v.x * sinA + v.y * cosA + pivotOut.y }
+    }
+}

@@ -1,28 +1,75 @@
-// ImDrawList of imgui_draw.cpp: vertices, indices and draw commands. The functions keep the order and the arithmetic of
-// the original, because the parity test compares their output bit by bit. Text is laid out in font_text.xl.
-//
-// Not ported yet: the channel splitter, paths, rounding and lines.
+// ImDrawList of imgui_draw.cpp: flags, the shared data, vertices, indices and draw commands, and the methods of the list.
+// The functions keep the order and the arithmetic of the original, because the parity test compares their output bit by
+// bit. The long bodies are in list_polyline.xl, list_convex.xl, list_path.xl, list_rect.xl, list_shapes.xl and
+// list_concave.xl; text is laid out in font_text.xl and the channels are in splitter.xl.
 
 from "std" import assert, Vec
-from "../core/types" import Vec2, Vec4, COL32_A_MASK, minF, maxF, isTruncated, sqrtF, rsqrtPrecise
+from "../core/types" import Vec2, Vec4, COL32_A_MASK, COL32_WHITE, FLT_MAX, PI, minF, maxF, isTruncated, cosF, sinF,
+    acosF, ceilF, clampI, absF
 from "texture" import TextureRef, TextureStatus, sameTexture
 from "font" import Font
 from "font_atlas" import FontAtlas
 from "font_text" import TEXT_CPU_FINE_CLIP
+from "splitter" import DrawListSplitter
+from "list_internal" import sameRectBits
+import * as strokes from "list_polyline"
+import * as fills from "list_convex"
+import * as paths from "list_path"
+import * as rects from "list_rect"
+import * as shapes from "list_shapes"
+import * as concave from "list_concave"
 
-/// ImDrawFlags, the ones used so far.
+/// ImDrawFlags: which corners `addRect`, `addRectFilled`, `pathRect` and `addImageRounded` round. None means all.
+export const DRAW_ROUND_TOP_LEFT: u32 = 1 << 4
+export const DRAW_ROUND_TOP_RIGHT: u32 = 1 << 5
+export const DRAW_ROUND_BOTTOM_LEFT: u32 = 1 << 6
+export const DRAW_ROUND_BOTTOM_RIGHT: u32 = 1 << 7
+/// No rounding, even when the rounding is above 0.
+export const DRAW_ROUND_NONE: u32 = 1 << 8
+export const DRAW_ROUND_ALL: u32 = DRAW_ROUND_TOP_LEFT | DRAW_ROUND_TOP_RIGHT | DRAW_ROUND_BOTTOM_LEFT |
+    DRAW_ROUND_BOTTOM_RIGHT
+export const DRAW_ROUND_TOP: u32 = DRAW_ROUND_TOP_LEFT | DRAW_ROUND_TOP_RIGHT
+export const DRAW_ROUND_BOTTOM: u32 = DRAW_ROUND_BOTTOM_LEFT | DRAW_ROUND_BOTTOM_RIGHT
+export const DRAW_ROUND_LEFT: u32 = DRAW_ROUND_BOTTOM_LEFT | DRAW_ROUND_TOP_LEFT
+export const DRAW_ROUND_RIGHT: u32 = DRAW_ROUND_BOTTOM_RIGHT | DRAW_ROUND_TOP_RIGHT
+/// A polyline whose last point is joined to the first.
+export const DRAW_CLOSED: u32 = 1 << 9
+/// Miter joins only, for polylines without corners sharper than 90 degrees.
 export const DRAW_JOIN_MITER: u32 = 1 << 10
+export const DRAW_CAP_SQUARE: u32 = 1 << 11
 export const DRAW_AA_FILL: u32 = 1 << 12
 export const DRAW_AA_LINES: u32 = 1 << 13
+/// Anti-aliased line ends, with `DRAW_AA_LINES`.
+export const DRAW_AA_LINE_ENDS: u32 = 1 << 14
+/// Where the stroke lies on the outline of the shape.
+export const DRAW_STROKE_INSIDE: u32 = 1 << 17
+export const DRAW_STROKE_CENTER: u32 = 2 << 17
+export const DRAW_STROKE_CENTER_BIASED: u32 = 3 << 17
+export const DRAW_STROKE_OUTSIDE: u32 = 4 << 17
+/// The positioning of before 1.93.0, with `DRAW_JOIN_MITER` and without `DRAW_AA_LINE_ENDS`.
 export const DRAW_STROKE_LEGACY: u32 = 7 << 17
 /// `addText` does not snap to whole pixels.
 export const DRAW_TEXT_NO_PIXEL_SNAP: u32 = 1 << 20
+export const DRAW_USE_TEX_FOR_ROUND_CORNERS: u32 = 1 << 21
 export const DRAW_USE_VTX_OFFSET: u32 = 1 << 22
-const DRAW_STROKE_MASK: u32 = 7 << 17
+export const DRAW_ALLOW_TEX_FOR_ROUND_CORNERS: u32 = 1 << 23
 
-const POLYLINE_MITER_ANGLE_LIMIT: f32 = -0.9999619
-const POLYLINE_MITER_LIMIT: f32 = 4.0
-const POLYLINE_CONVEX_POLY_MAX_BEVELS: usize = 2
+export const DRAW_ROUND_MASK: u32 = DRAW_ROUND_ALL | DRAW_ROUND_NONE
+export const DRAW_STROKE_MASK: u32 = 7 << 17
+/// ImDrawFlags_InvalidMask_: bits that no flag has, to catch a swapped thickness.
+export const DRAW_INVALID_MASK: u32 = 0x8000000F
+const DRAW_ALLOW_IN_PUSH_SCOPE: u32 = DRAW_AA_FILL | DRAW_AA_LINES | DRAW_AA_LINE_ENDS | DRAW_STROKE_LEGACY |
+    DRAW_TEXT_NO_PIXEL_SNAP | DRAW_USE_TEX_FOR_ROUND_CORNERS | DRAW_USE_VTX_OFFSET | DRAW_ROUND_MASK
+const DRAW_ALLOW_IN_FRAME_SCOPE: u32 = DRAW_ALLOW_IN_PUSH_SCOPE | DRAW_ALLOW_TEX_FOR_ROUND_CORNERS
+/// The depth of `pushDrawFlag`.
+const DRAW_FLAGS_STACK_SIZE: usize = 3
+
+export const CIRCLE_AUTO_SEGMENT_MIN: i32 = 4
+export const CIRCLE_AUTO_SEGMENT_MAX: i32 = 512
+/// IM_DRAWLIST_ARCFAST_TABLE_SIZE: samples of the whole circle. IM_DRAWLIST_ARCFAST_SAMPLE_MAX is the same.
+export const ARC_FAST_TABLE_SIZE: i32 = 48
+export const ARC_FAST_SAMPLE_MAX: i32 = 48
+const CIRCLE_SEGMENT_COUNTS_SIZE: usize = 64
 
 /// ImDrawVert, 20 bytes.
 @repr(c) export struct DrawVert { pos: Vec2, uv: Vec2, col: u32 }
@@ -45,7 +92,15 @@ export struct DrawCmd {
     userCallbackDataOffset: i32
 }
 
-/// ImDrawListSharedData, the fields used so far. It must outlive its draw lists.
+/// ImDrawCmdHeader: the settings of the next primitives.
+export struct DrawCmdHeader {
+    clipRect: Vec4
+    texRef: TextureRef
+    vtxOffset: u32
+}
+
+/// ImDrawListSharedData. It must outlive its draw lists. Without a context, `curveTessellationMaxError` and
+/// `setCircleTessellationMaxError` must be set before curves and circles are drawn.
 export class DrawListSharedData {
     /// UV of the white pixel in the atlas.
     texUvWhitePixel: Vec2
@@ -59,21 +114,63 @@ export class DrawListSharedData {
     fontSize: f32
     /// `fontSize` / the size of the current baked.
     fontScale: f32
-    clipRectFullscreen: Vec4
+    /// Tessellation tolerance of the Bezier curves, in pixels.
+    curveTessellationMaxError: f32
+    /// Largest distance between a circle and its polygon. Set it with `setCircleTessellationMaxError`.
+    circleTessellationMaxError: f32
     initialDrawFlags: u32
+    clipRectFullscreen: Vec4
     tempBuffer: Vec<Vec2>
     /// The draw lists that use it.
     drawLists: Vec<*DrawList>
+    /// Points of the unit circle.
+    arcFastVtx: [Vec2; 48]
+    /// Above this radius `pathArcTo` computes each point.
+    arcFastRadiusCutoff: f32
+    /// Segment counts of the circles with a small radius.
+    circleSegmentCounts: [u8; 64]
 
     fn init(self) {
         self.texUvWhitePixel = Vec2 { x: 0.0, y: 0.0 }
         self.clipRectFullscreen = Vec4 { x: -8192.0, y: -8192.0, z: 8192.0, w: 8192.0 }
         self.initialDrawFlags = DRAW_AA_FILL | DRAW_AA_LINES
+        for i in 0..ARC_FAST_TABLE_SIZE as usize {
+            local a = (i as f32 * 2.0 * PI) / ARC_FAST_TABLE_SIZE as f32
+            self.arcFastVtx[i] = Vec2 { x: cosF(a), y: sinF(a) }
+        }
     }
 
     fn drop(self) {
         assert!(self.drawLists.length() == 0, "DrawListSharedData is deleted before its draw lists")
     }
+
+    /// SetCircleTessellationMaxError.
+    fn setCircleTessellationMaxError(self, maxError: f32) {
+        if self.circleTessellationMaxError == maxError { return }
+        assert!(maxError > 0.0)
+        self.circleTessellationMaxError = maxError
+        for i in 0..CIRCLE_SEGMENT_COUNTS_SIZE {
+            local radius = i as f32
+            // A count above 255 wraps, as the ImU8 of the original.
+            local count = i > 0 ? circleAutoSegmentCalc(radius, maxError) : ARC_FAST_SAMPLE_MAX
+            self.circleSegmentCounts[i] = count as u8
+        }
+        self.arcFastRadiusCutoff = circleAutoSegmentCalcRadius(ARC_FAST_SAMPLE_MAX, maxError)
+    }
+}
+
+/// IM_DRAWLIST_CIRCLE_AUTO_SEGMENT_CALC: an even number of segments for a circle of `radius`.
+fn circleAutoSegmentCalc(radius: f32, maxError: f32) -> i32 {
+    local c = PI / acosF(1.0 - minF(maxError, radius) / radius)
+    // A count that no int holds, or NaN, ends at the smallest one in the C++ build.
+    if !(c < 2147483000.0) { return CIRCLE_AUTO_SEGMENT_MIN }
+    local v = ceilF(c) as i32
+    return clampI((v + 1) / 2 * 2, CIRCLE_AUTO_SEGMENT_MIN, CIRCLE_AUTO_SEGMENT_MAX)
+}
+
+/// IM_DRAWLIST_CIRCLE_AUTO_SEGMENT_CALC_R: the radius that takes `n` segments.
+fn circleAutoSegmentCalcRadius(n: i32, maxError: f32) -> f32 {
+    return maxError / (1.0 - cosF(PI / maxF(n as f32, PI)))
 }
 
 export class DrawList {
@@ -82,16 +179,21 @@ export class DrawList {
     idxBuffer: Vec<u16>
     vtxBuffer: Vec<DrawVert>
     flags: u32
-    data: *DrawListSharedData
-    headerClipRect: Vec4
-    headerTexRef: TextureRef
-    headerVtxOffset: u32
+    /// The vertex number the next primitive starts with; starts again at a new `vtxOffset`.
     vtxCurrentIdx: u32
+    data: *DrawListSharedData
+    /// Where the next vertex and index of a reserved primitive go.
     vtxWrite: usize
     idxWrite: usize
+    /// The path that `pathFillConvex` or `pathStroke` will draw.
+    path: Vec<Vec2>
+    cmdHeader: DrawCmdHeader
+    /// For `channelsSplit`; a `DrawListSplitter` of your own can be nested.
+    splitter: DrawListSplitter
     clipRectStack: Vec<Vec4>
     textureStack: Vec<TextureRef>
     callbacksData: Vec<u8>
+    drawFlagsStack: Vec<u32>
     fringeScale: f32
     invFringeScale: f32
     fringeScaleIsInteger: bool
@@ -121,34 +223,69 @@ export class DrawList {
 
     /// _ResetForNewFrame. Call it before the first primitive of every frame.
     fn resetForNewFrame(self) {
+        if self.splitter.count > 1 { self.splitter.merge(self as *DrawList) }
+
         self.cmdBuffer.clear()
         self.idxBuffer.clear()
         self.vtxBuffer.clear()
         self.flags = self.data.initialDrawFlags
-        self.headerClipRect = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-        self.headerTexRef = TextureRef { texData: nil, texId: 0 }
-        self.headerVtxOffset = 0
+        assert!((self.flags & ~DRAW_ALLOW_IN_FRAME_SCOPE) == 0)
+        self.cmdHeader = DrawCmdHeader {}
         self.vtxCurrentIdx = 0
         self.vtxWrite = 0
         self.idxWrite = 0
         self.clipRectStack.clear()
         self.textureStack.clear()
         self.callbacksData.clear()
+        self.drawFlagsStack.clear()
+        self.path.clear()
+        self.splitter.clear()
         self.cmdBuffer.push(DrawCmd {})
+    }
+
+    /// _ClearFreeMemory: empties the list and frees its buffers.
+    fn clearFreeMemory(self) {
+        self.cmdBuffer = Vec<DrawCmd>()
+        self.idxBuffer = Vec<u16>()
+        self.vtxBuffer = Vec<DrawVert>()
+        self.flags = 0
+        self.vtxCurrentIdx = 0
+        self.vtxWrite = 0
+        self.idxWrite = 0
+        self.clipRectStack = Vec<Vec4>()
+        self.textureStack = Vec<TextureRef>()
+        self.callbacksData = Vec<u8>()
+        self.drawFlagsStack = Vec<u32>()
+        self.path = Vec<Vec2>()
+        self.splitter.clearFreeMemory()
+    }
+
+    /// CloneOutput: a new list with copies of the commands, indices and vertices. The caller deletes it.
+    fn cloneOutput(self) -> *DrawList {
+        local dst = new DrawList(nil)
+        dst.cmdBuffer = self.cmdBuffer.clone()
+        dst.idxBuffer = self.idxBuffer.clone()
+        dst.vtxBuffer = self.vtxBuffer.clone()
+        dst.flags = self.flags
+        return dst
     }
 
     /// _SetPixelDensity.
     fn setPixelDensity(self, pixelDensity: f32) {
+        assert!(pixelDensity > 0.0)
         self.fringeScale = 1.0 / pixelDensity
         self.invFringeScale = pixelDensity
         self.fringeScaleIsInteger = isTruncated(self.invFringeScale)
     }
 
+    /// AddDrawCmd: the next primitives go into a new draw call.
     fn addDrawCmd(self) {
+        local clip = self.cmdHeader.clipRect
+        assert!(clip.x <= clip.z && clip.y <= clip.w)
         self.cmdBuffer.push(DrawCmd {
-            clipRect: self.headerClipRect,
-            texRef: self.headerTexRef,
-            vtxOffset: self.headerVtxOffset,
+            clipRect: clip,
+            texRef: self.cmdHeader.texRef,
+            vtxOffset: self.cmdHeader.vtxOffset,
             idxOffset: self.idxBuffer.length() as u32,
             elemCount: 0,
         })
@@ -166,6 +303,7 @@ export class DrawList {
     /// AddCallback. With `dataSize` above 0 the list keeps a copy of the data.
     fn addCallback(self, callback: DrawCallback, data: *void = nil, dataSize: usize = 0) {
         assert!(callback != nil, "DrawList.addCallback: nil callback")
+        assert!(self.cmdBuffer.last().userCallback == nil)
         if self.cmdBuffer.last().elemCount != 0 { self.addDrawCmd() }
         local curr = self.cmdBuffer.last()
         curr.userCallback = callback
@@ -174,30 +312,49 @@ export class DrawList {
             curr.userCallbackDataSize = 0
             curr.userCallbackDataOffset = -1
         } else {
+            assert!(data != nil)
+            assert!(dataSize < (1 << 31))
             // The address is set when the frame is finished: the buffer may still move.
             curr.userCallbackData = nil
             curr.userCallbackDataSize = dataSize as i32
             curr.userCallbackDataOffset = self.callbacksData.length() as i32
             local bytes = data as *u8
-            for i in 0..dataSize { self.callbacksData.push(*((bytes as usize + i) as *u8)) }
+            for i in 0..dataSize { self.callbacksData.push(bytes[i]) }
         }
         self.addDrawCmd()   // a new command after the callback
     }
 
-    /// Whether `cmd` could take the primitives of the current header.
+    /// ImDrawCmd_HeaderCompare against the current header: the bytes of the clip rectangle, the texture and the offset.
     fn headerMatches(self, cmd: *DrawCmd) -> bool {
-        return sameRect(self.headerClipRect, cmd.clipRect) && sameTexture(self.headerTexRef, cmd.texRef)
-            && self.headerVtxOffset == cmd.vtxOffset
+        return sameRectBits(&self.cmdHeader.clipRect, &cmd.clipRect) && sameTexture(self.cmdHeader.texRef, cmd.texRef)
+            && self.cmdHeader.vtxOffset == cmd.vtxOffset
+    }
+
+    /// _TryMergeDrawCmds: joins the last two commands when they match.
+    fn tryMergeDrawCmds(self) {
+        local n = self.cmdBuffer.length()
+        if n < 2 { return }
+        local curr = self.cmdBuffer.get(n - 1)
+        local prev = self.cmdBuffer.get(n - 2)
+        if sameRectBits(&curr.clipRect, &prev.clipRect) && sameTexture(curr.texRef, prev.texRef)
+            && curr.vtxOffset == prev.vtxOffset && prev.idxOffset + prev.elemCount == curr.idxOffset
+            && curr.userCallback == nil && prev.userCallback == nil {
+            prev.elemCount += curr.elemCount
+            self.cmdBuffer.pop()
+        }
     }
 
     /// _OnChangedClipRect.
     fn onChangedClipRect(self) {
         local n = self.cmdBuffer.length()
         local curr = self.cmdBuffer.get(n - 1)
-        if curr.elemCount != 0 && !sameRect(curr.clipRect, self.headerClipRect) {
+        if curr.elemCount != 0 && !sameRectBits(&curr.clipRect, &self.cmdHeader.clipRect) {
             self.addDrawCmd()
             return
         }
+        assert!(curr.userCallback == nil)
+
+        // Merge with the previous command if it matches.
         if curr.elemCount == 0 && n > 1 {
             local prev = self.cmdBuffer.get(n - 2)
             if self.headerMatches(prev) && prev.idxOffset + prev.elemCount == curr.idxOffset
@@ -206,17 +363,18 @@ export class DrawList {
                 return
             }
         }
-        curr.clipRect = self.headerClipRect
+        curr.clipRect = self.cmdHeader.clipRect
     }
 
     /// _OnChangedTexture.
     fn onChangedTexture(self) {
         local n = self.cmdBuffer.length()
         local curr = self.cmdBuffer.get(n - 1)
-        if curr.elemCount != 0 && !sameTexture(curr.texRef, self.headerTexRef) {
+        if curr.elemCount != 0 && !sameTexture(curr.texRef, self.cmdHeader.texRef) {
             self.addDrawCmd()
             return
         }
+        // The atlas also calls it when the last command is a callback.
         if curr.userCallback != nil { return }
         if curr.elemCount == 0 && n > 1 {
             local prev = self.cmdBuffer.get(n - 2)
@@ -226,32 +384,7 @@ export class DrawList {
                 return
             }
         }
-        curr.texRef = self.headerTexRef
-    }
-
-    fn pushTexture(self, texRef: TextureRef) {
-        self.textureStack.push(texRef)
-        self.headerTexRef = texRef
-        if texRef.texData != nil {
-            assert!(texRef.texData.status != TextureStatus.WantDestroy
-                && texRef.texData.status != TextureStatus.Destroyed)
-        }
-        self.onChangedTexture()
-    }
-
-    fn popTexture(self) {
-        self.textureStack.pop()
-        local n = self.textureStack.length()
-        self.headerTexRef = n == 0 ? TextureRef { texData: nil, texId: 0 } : *self.textureStack.get(n - 1)
-        self.onChangedTexture()
-    }
-
-    /// _SetTexture: replaces the top of the texture stack, for a change of the font atlas or of the font.
-    fn setTexture(self, texRef: TextureRef) {
-        if sameTexture(self.headerTexRef, texRef) { return }
-        self.headerTexRef = texRef
-        *self.textureStack.last() = texRef
-        self.onChangedTexture()
+        curr.texRef = self.cmdHeader.texRef
     }
 
     /// _OnChangedVtxOffset.
@@ -262,14 +395,25 @@ export class DrawList {
             self.addDrawCmd()
             return
         }
-        curr.vtxOffset = self.headerVtxOffset
+        assert!(curr.userCallback == nil)
+        curr.vtxOffset = self.cmdHeader.vtxOffset
+    }
+
+    /// _CalcCircleAutoSegmentCount.
+    fn calcCircleAutoSegmentCount(self, radius: f32) -> i32 {
+        radius *= self.invFringeScale
+        local rounded = radius + 0.999   // ceil, to never lose accuracy
+        if rounded > -1.0 && rounded < CIRCLE_SEGMENT_COUNTS_SIZE as f32 {
+            return self.data.circleSegmentCounts[(rounded as i32) as usize] as i32
+        }
+        return circleAutoSegmentCalc(radius, self.data.circleTessellationMaxError)
     }
 
     /// Scissoring of the renderer. It does not clip the vertices.
     fn pushClipRect(self, min: Vec2, max: Vec2, intersectWithCurrent: bool = false) {
         local cr = Vec4 { x: min.x, y: min.y, z: max.x, w: max.y }
         if intersectWithCurrent {
-            local current = self.headerClipRect
+            local current = self.cmdHeader.clipRect
             if cr.x < current.x { cr.x = current.x }
             if cr.y < current.y { cr.y = current.y }
             if cr.z > current.z { cr.z = current.z }
@@ -278,7 +422,7 @@ export class DrawList {
         cr.z = maxF(cr.x, cr.z)
         cr.w = maxF(cr.y, cr.w)
         self.clipRectStack.push(cr)
-        self.headerClipRect = cr
+        self.cmdHeader.clipRect = cr
         self.onChangedClipRect()
     }
 
@@ -290,40 +434,151 @@ export class DrawList {
     fn popClipRect(self) {
         self.clipRectStack.pop()
         local n = self.clipRectStack.length()
-        self.headerClipRect = n == 0 ? self.data.clipRectFullscreen : *self.clipRectStack.get(n - 1)
+        self.cmdHeader.clipRect = n == 0 ? self.data.clipRectFullscreen : *self.clipRectStack.get(n - 1)
         self.onChangedClipRect()
     }
 
-    /// PrimReserve: room for the indices and vertices of the primitive that follows.
-    fn primReserve(self, idxCount: usize, vtxCount: usize) {
-        if self.vtxCurrentIdx as usize + vtxCount >= (1 << 16) && (self.flags & DRAW_USE_VTX_OFFSET) != 0 {
-            self.headerVtxOffset = self.vtxBuffer.length() as u32
-            self.onChangedVtxOffset()
+    /// The top-left corner of the current clip rectangle; panics without one.
+    fn getClipRectMin(self) -> Vec2 {
+        local cr = self.clipRectStack.last()
+        return Vec2 { x: cr.x, y: cr.y }
+    }
+
+    fn getClipRectMax(self) -> Vec2 {
+        local cr = self.clipRectStack.last()
+        return Vec2 { x: cr.z, y: cr.w }
+    }
+
+    fn pushTexture(self, texRef: TextureRef) {
+        self.textureStack.push(texRef)
+        self.cmdHeader.texRef = texRef
+        if texRef.texData != nil {
+            assert!(texRef.texData.status != TextureStatus.WantDestroy
+                && texRef.texData.status != TextureStatus.Destroyed)
         }
-        self.cmdBuffer.last().elemCount += idxCount as u32
-        self.vtxWrite = self.vtxBuffer.length()
-        for _ in 0..vtxCount { self.vtxBuffer.push(DrawVert {}) }
-        self.idxWrite = self.idxBuffer.length()
-        for _ in 0..idxCount { self.idxBuffer.push(0) }
+        self.onChangedTexture()
     }
 
-    fn primUnreserve(self, idxCount: usize, vtxCount: usize) {
-        self.cmdBuffer.last().elemCount -= idxCount as u32
-        self.vtxBuffer.truncate(self.vtxBuffer.length() - vtxCount)
-        self.idxBuffer.truncate(self.idxBuffer.length() - idxCount)
+    fn popTexture(self) {
+        self.textureStack.pop()
+        local n = self.textureStack.length()
+        self.cmdHeader.texRef = n == 0 ? TextureRef { texData: nil, texId: 0 } : *self.textureStack.get(n - 1)
+        self.onChangedTexture()
     }
 
-    fn writeVtx(self, x: f32, y: f32, uv: Vec2, col: u32) {
-        *self.vtxBuffer.get(self.vtxWrite) = DrawVert { pos: Vec2 { x: x, y: y }, uv: uv, col: col }
-        self.vtxWrite += 1
-        self.vtxCurrentIdx += 1
+    /// Sets or clears `flags` until `popDrawFlag`; 3 deep.
+    fn pushDrawFlag(self, flags: u32, enabled: bool) {
+        assert!((flags & ~DRAW_ALLOW_IN_PUSH_SCOPE) == 0)
+        assert!((flags & DRAW_STROKE_MASK) == 0 || (flags & DRAW_STROKE_MASK) == DRAW_STROKE_LEGACY)
+        assert!(self.drawFlagsStack.length() < DRAW_FLAGS_STACK_SIZE, "pushDrawFlag() has a depth limit")
+        self.drawFlagsStack.push(self.flags)
+        if enabled {
+            self.flags |= flags
+        } else {
+            self.flags &= ~flags
+        }
     }
 
-    fn writeTri(self, a: u32, b: u32, c: u32) {
-        *self.idxBuffer.get(self.idxWrite) = a as u16
-        *self.idxBuffer.get(self.idxWrite + 1) = b as u16
-        *self.idxBuffer.get(self.idxWrite + 2) = c as u16
-        self.idxWrite += 3
+    fn popDrawFlag(self) {
+        assert!(self.drawFlagsStack.length() > 0, "popDrawFlag() too many times!")
+        self.flags = self.drawFlagsStack.pop()
+    }
+
+    /// _SetTexture: replaces the top of the texture stack, for a change of the font atlas or of the font.
+    fn setTexture(self, texRef: TextureRef) {
+        if sameTexture(self.cmdHeader.texRef, texRef) { return }
+        self.cmdHeader.texRef = texRef
+        *self.textureStack.last() = texRef
+        self.onChangedTexture()
+    }
+
+    // Primitives. Filled shapes must be clockwise: the anti-aliasing fringe depends on it.
+
+    /// A segment, with the stroke at its center by default.
+    fn addLine(self, p1: Vec2, p2: Vec2, col: u32, thickness: f32 = 1.0, flags: u32 = 0) {
+        strokes.addLine(self as *DrawList, p1, p2, col, thickness, flags)
+    }
+
+    /// A horizontal line, with the thickness below `y` by default.
+    fn addLineH(self, minX: f32, maxX: f32, y: f32, col: u32, thickness: f32 = 1.0, flags: u32 = 0) {
+        strokes.addLineH(self as *DrawList, minX, maxX, y, col, thickness, flags)
+    }
+
+    /// A vertical line, with the thickness right of `x` by default.
+    fn addLineV(self, x: f32, minY: f32, maxY: f32, col: u32, thickness: f32 = 1.0, flags: u32 = 0) {
+        strokes.addLineV(self as *DrawList, x, minY, maxY, col, thickness, flags)
+    }
+
+    /// A border, inside the rectangle by default.
+    fn addRect(self, min: Vec2, max: Vec2, col: u32, rounding: f32 = 0.0, thickness: f32 = 1.0, flags: u32 = 0) {
+        rects.addRect(self as *DrawList, min, max, col, rounding, thickness, flags)
+    }
+
+    fn addRectFilled(self, min: Vec2, max: Vec2, col: u32, rounding: f32 = 0.0, flags: u32 = 0) {
+        rects.addRectFilled(self as *DrawList, min, max, col, rounding, flags)
+    }
+
+    /// Corners in the order top-left, top-right, bottom-right, bottom-left.
+    fn addRectFilledMultiColor(self, min: Vec2, max: Vec2, upperLeft: u32, upperRight: u32, bottomRight: u32,
+        bottomLeft: u32) {
+        rects.addRectFilledMultiColor(self as *DrawList, min, max, upperLeft, upperRight, bottomRight, bottomLeft)
+    }
+
+    fn addQuad(self, p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, col: u32, thickness: f32 = 1.0, flags: u32 = 0) {
+        shapes.addQuad(self as *DrawList, p1, p2, p3, p4, col, thickness, flags)
+    }
+
+    fn addQuadFilled(self, p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, col: u32) {
+        shapes.addQuadFilled(self as *DrawList, p1, p2, p3, p4, col)
+    }
+
+    fn addTriangle(self, p1: Vec2, p2: Vec2, p3: Vec2, col: u32, thickness: f32 = 1.0, flags: u32 = 0) {
+        shapes.addTriangle(self as *DrawList, p1, p2, p3, col, thickness, flags)
+    }
+
+    fn addTriangleFilled(self, p1: Vec2, p2: Vec2, p3: Vec2, col: u32) {
+        shapes.addTriangleFilled(self as *DrawList, p1, p2, p3, col)
+    }
+
+    /// `numSegments` 0 takes as many as the radius needs.
+    fn addCircle(self, center: Vec2, radius: f32, col: u32, numSegments: i32 = 0, thickness: f32 = 1.0,
+        flags: u32 = 0) {
+        shapes.addCircle(self as *DrawList, center, radius, col, numSegments, thickness, flags)
+    }
+
+    fn addCircleFilled(self, center: Vec2, radius: f32, col: u32, numSegments: i32 = 0) {
+        shapes.addCircleFilled(self as *DrawList, center, radius, col, numSegments)
+    }
+
+    /// A regular polygon with exactly `numSegments` sides.
+    fn addNgon(self, center: Vec2, radius: f32, col: u32, numSegments: i32, thickness: f32 = 1.0, flags: u32 = 0) {
+        shapes.addNgon(self as *DrawList, center, radius, col, numSegments, thickness, flags)
+    }
+
+    fn addNgonFilled(self, center: Vec2, radius: f32, col: u32, numSegments: i32) {
+        shapes.addNgonFilled(self as *DrawList, center, radius, col, numSegments)
+    }
+
+    /// `radius` holds both radii, `rot` is in radians.
+    fn addEllipse(self, center: Vec2, radius: Vec2, col: u32, rot: f32 = 0.0, numSegments: i32 = 0,
+        thickness: f32 = 1.0, flags: u32 = 0) {
+        shapes.addEllipse(self as *DrawList, center, radius, col, rot, numSegments, thickness, flags)
+    }
+
+    fn addEllipseFilled(self, center: Vec2, radius: Vec2, col: u32, rot: f32 = 0.0, numSegments: i32 = 0) {
+        shapes.addEllipseFilled(self as *DrawList, center, radius, col, rot, numSegments)
+    }
+
+    /// A cubic Bezier curve with 4 control points.
+    fn addBezierCubic(self, p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, col: u32, thickness: f32, numSegments: i32 = 0,
+        flags: u32 = 0) {
+        shapes.addBezierCubic(self as *DrawList, p1, p2, p3, p4, col, thickness, numSegments, flags)
+    }
+
+    /// A quadratic Bezier curve with 3 control points.
+    fn addBezierQuadratic(self, p1: Vec2, p2: Vec2, p3: Vec2, col: u32, thickness: f32, numSegments: i32 = 0,
+        flags: u32 = 0) {
+        shapes.addBezierQuadratic(self as *DrawList, p1, p2, p3, col, thickness, numSegments, flags)
     }
 
     /// AddText with the font and size of the shared data. The texture of its atlas must be bound.
@@ -341,7 +596,7 @@ export class DrawList {
         if font == nil { font = self.data.font }
         if fontSize == 0.0 { fontSize = self.data.fontSize }
 
-        local clipRect = self.headerClipRect
+        local clipRect = self.cmdHeader.clipRect
         if cpuFineClipRect != nil {
             clipRect.x = maxF(clipRect.x, cpuFineClipRect.x)
             clipRect.y = maxF(clipRect.y, cpuFineClipRect.y)
@@ -350,6 +605,173 @@ export class DrawList {
         }
         font.renderText(self as *DrawList, fontSize, pos, col, clipRect, text, wrapWidth,
             cpuFineClipRect != nil ? TEXT_CPU_FINE_CLIP : 0)
+    }
+
+    /// `points` is a polyline; `DRAW_CLOSED` joins its ends.
+    fn addPolyline(self, points: []Vec2, col: u32, thickness: f32, flags: u32 = 0) {
+        strokes.addPolyline(self as *DrawList, points, col, thickness, flags, FLT_MAX)
+    }
+
+    /// The points of a convex polygon, clockwise.
+    fn addConvexPolyFilled(self, points: []Vec2, col: u32, flags: u32 = 0) {
+        fills.addConvexPolyFilled(self as *DrawList, points, col, flags)
+    }
+
+    /// A simple polygon (no holes, no self-intersection), clockwise. Costs O(n^2).
+    fn addConcavePolyFilled(self, points: []Vec2, col: u32) {
+        concave.addConcavePolyFilled(self as *DrawList, points, col)
+    }
+
+    // Images.
+
+    /// The whole texture.
+    fn addImage(self, texRef: TextureRef, min: Vec2, max: Vec2) {
+        self.addImage(texRef, min, max, Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: 1.0, y: 1.0 })
+    }
+
+    fn addImage(self, texRef: TextureRef, min: Vec2, max: Vec2, uvMin: Vec2, uvMax: Vec2, col: u32 = COL32_WHITE) {
+        shapes.addImage(self as *DrawList, texRef, min, max, uvMin, uvMax, col)
+    }
+
+    /// The whole texture on four corners, clockwise from the top left one.
+    fn addImageQuad(self, texRef: TextureRef, p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2) {
+        self.addImageQuad(texRef, p1, p2, p3, p4, Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: 1.0, y: 0.0 },
+            Vec2 { x: 1.0, y: 1.0 }, Vec2 { x: 0.0, y: 1.0 })
+    }
+
+    fn addImageQuad(self, texRef: TextureRef, p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, uv1: Vec2, uv2: Vec2,
+        uv3: Vec2, uv4: Vec2, col: u32 = COL32_WHITE) {
+        shapes.addImageQuad(self as *DrawList, texRef, p1, p2, p3, p4, uv1, uv2, uv3, uv4, col)
+    }
+
+    fn addImageRounded(self, texRef: TextureRef, min: Vec2, max: Vec2, uvMin: Vec2, uvMax: Vec2, col: u32,
+        rounding: f32, flags: u32 = 0) {
+        shapes.addImageRounded(self as *DrawList, texRef, min, max, uvMin, uvMax, col, rounding, flags)
+    }
+
+    // The path: add points, then finish with `pathFillConvex`, `pathFillConcave` or `pathStroke`.
+
+    fn pathClear(self) { self.path.clear() }
+
+    fn pathLineTo(self, pos: Vec2) { self.path.push(pos) }
+
+    /// Adds `pos` unless its bytes are those of the last point.
+    fn pathLineToMergeDuplicate(self, pos: Vec2) {
+        local n = self.path.length()
+        if n != 0 {
+            local last = *self.path.get(n - 1)
+            if sameVecBits(&last, &pos) { return }
+        }
+        self.path.push(pos)
+    }
+
+    fn pathFillConvex(self, col: u32, flags: u32 = 0) {
+        fills.addConvexPolyFilled(self as *DrawList, self.path.asSlice(), col, flags)
+        self.path.clear()
+    }
+
+    fn pathFillConcave(self, col: u32) {
+        concave.addConcavePolyFilled(self as *DrawList, self.path.asSlice(), col)
+        self.path.clear()
+    }
+
+    fn pathStroke(self, col: u32, thickness: f32 = 1.0, flags: u32 = 0) {
+        strokes.addPolyline(self as *DrawList, self.path.asSlice(), col, thickness, flags, FLT_MAX)
+        self.path.clear()
+    }
+
+    /// An arc from the angle `aMin` to `aMax`, in radians.
+    fn pathArcTo(self, center: Vec2, radius: f32, aMin: f32, aMax: f32, numSegments: i32 = 0) {
+        paths.pathArcTo(self as *DrawList, center, radius, aMin, aMax, numSegments)
+    }
+
+    /// An arc in twelfths of the circle: 0 is east, 3 south, 6 west, 9 north.
+    fn pathArcToFast(self, center: Vec2, radius: f32, aMinOf12: i32, aMaxOf12: i32) {
+        paths.pathArcToFast(self as *DrawList, center, radius, aMinOf12, aMaxOf12)
+    }
+
+    /// _PathArcToFastEx: between two samples of the table of 48. A step of 0 is chosen by the radius.
+    fn pathArcToFastEx(self, center: Vec2, radius: f32, aMinSample: i32, aMaxSample: i32, aStep: i32) {
+        paths.pathArcToFastEx(self as *DrawList, center, radius, aMinSample, aMaxSample, aStep)
+    }
+
+    /// _PathArcToN: `numSegments` + 1 points, with both ends.
+    fn pathArcToN(self, center: Vec2, radius: f32, aMin: f32, aMax: f32, numSegments: i32) {
+        paths.pathArcToN(self as *DrawList, center, radius, aMin, aMax, numSegments)
+    }
+
+    fn pathEllipticalArcTo(self, center: Vec2, radius: Vec2, rot: f32, aMin: f32, aMax: f32, numSegments: i32 = 0) {
+        paths.pathEllipticalArcTo(self as *DrawList, center, radius, rot, aMin, aMax, numSegments)
+    }
+
+    /// A cubic Bezier curve from the last point of the path, which must have one.
+    fn pathBezierCubicCurveTo(self, p2: Vec2, p3: Vec2, p4: Vec2, numSegments: i32 = 0) {
+        paths.pathBezierCubicCurveTo(self as *DrawList, p2, p3, p4, numSegments)
+    }
+
+    /// A quadratic Bezier curve from the last point of the path, which must have one.
+    fn pathBezierQuadraticCurveTo(self, p2: Vec2, p3: Vec2, numSegments: i32 = 0) {
+        paths.pathBezierQuadraticCurveTo(self as *DrawList, p2, p3, numSegments)
+    }
+
+    fn pathRect(self, min: Vec2, max: Vec2, rounding: f32 = 0.0, flags: u32 = 0) {
+        paths.pathRect(self as *DrawList, min, max, rounding, flags)
+    }
+
+    // Channels: layers that are drawn out of order and merged at the end.
+
+    fn channelsSplit(self, count: i32) { self.splitter.split(self as *DrawList, count) }
+
+    fn channelsMerge(self) { self.splitter.merge(self as *DrawList) }
+
+    fn channelsSetCurrent(self, n: i32) { self.splitter.setCurrentChannel(self as *DrawList, n) }
+
+    /// PrimReserve: room for the indices and vertices of the primitive that follows.
+    fn primReserve(self, idxCount: usize, vtxCount: usize) {
+        if self.vtxCurrentIdx as usize + vtxCount >= (1 << 16) && (self.flags & DRAW_USE_VTX_OFFSET) != 0 {
+            self.cmdHeader.vtxOffset = self.vtxBuffer.length() as u32
+            self.onChangedVtxOffset()
+        }
+        self.cmdBuffer.last().elemCount += idxCount as u32
+        self.vtxWrite = self.vtxBuffer.length()
+        for _ in 0..vtxCount { self.vtxBuffer.push(DrawVert {}) }
+        self.idxWrite = self.idxBuffer.length()
+        for _ in 0..idxCount { self.idxBuffer.push(0) }
+    }
+
+    /// Gives back the end of the last reservation.
+    fn primUnreserve(self, idxCount: usize, vtxCount: usize) {
+        self.cmdBuffer.last().elemCount -= idxCount as u32
+        self.vtxBuffer.truncate(self.vtxBuffer.length() - vtxCount)
+        self.idxBuffer.truncate(self.idxBuffer.length() - idxCount)
+    }
+
+    /// IM_APPEND_VTX.
+    fn writeVtx(self, x: f32, y: f32, uv: Vec2, col: u32) {
+        *self.vtxBuffer.get(self.vtxWrite) = DrawVert { pos: Vec2 { x: x, y: y }, uv: uv, col: col }
+        self.vtxWrite += 1
+        self.vtxCurrentIdx += 1
+    }
+
+    /// IM_APPEND_TRI.
+    fn writeTri(self, a: u32, b: u32, c: u32) {
+        *self.idxBuffer.get(self.idxWrite) = a as u16
+        *self.idxBuffer.get(self.idxWrite + 1) = b as u16
+        *self.idxBuffer.get(self.idxWrite + 2) = c as u16
+        self.idxWrite += 3
+    }
+
+    fn primWriteVtx(self, pos: Vec2, uv: Vec2, col: u32) { self.writeVtx(pos.x, pos.y, uv, col) }
+
+    fn primWriteIdx(self, idx: u16) {
+        *self.idxBuffer.get(self.idxWrite) = idx
+        self.idxWrite += 1
+    }
+
+    /// A vertex with an index of its own.
+    fn primVtx(self, pos: Vec2, uv: Vec2, col: u32) {
+        self.primWriteIdx(self.vtxCurrentIdx as u16)
+        self.primWriteVtx(pos, uv, col)
     }
 
     /// PrimRect, after `primReserve(6, 4)`.
@@ -375,212 +797,49 @@ export class DrawList {
         self.writeVtx(a.x, c.y, Vec2 { x: uvA.x, y: uvC.y }, col)
     }
 
-    fn addImage(self, texRef: TextureRef, min: Vec2, max: Vec2, uvMin: Vec2, uvMax: Vec2, col: u32 = 0xFFFFFFFF) {
-        if (col & COL32_A_MASK) == 0 { return }
-        local push = !sameTexture(texRef, self.headerTexRef)
-        if push { self.pushTexture(texRef) }
-        self.primReserve(6, 4)
-        self.primRectUv(min, max, uvMin, uvMax, col)
-        if push { self.popTexture() }
-    }
-
-    /// AddRectFilled with square corners.
-    fn addRectFilled(self, min: Vec2, max: Vec2, col: u32) {
-        if (col & COL32_A_MASK) == 0 { return }
-        local width = max.x - min.x
-        local height = max.y - min.y
-        local minDim = minF(width, height)
-
-        if (self.flags & DRAW_STROKE_MASK) == DRAW_STROKE_LEGACY {
-            self.primReserve(6, 4)
-            self.primRect(min, max, col)
-            return
-        }
-
-        // Smaller than a pixel in one dimension.
-        if minDim < self.fringeScale {
-            if minDim < (1.0 / 255.0) * self.fringeScale { return }
-            if width < self.fringeScale {
-                col = alphaMultiply(col, width * self.invFringeScale)
-                width = self.fringeScale
-            }
-            if height < self.fringeScale {
-                col = alphaMultiply(col, height * self.invFringeScale)
-                height = self.fringeScale
-            }
-            local thin: [Vec2; 4] = [min, Vec2 { x: min.x + width, y: min.y },
-                Vec2 { x: min.x + width, y: min.y + height }, Vec2 { x: min.x, y: min.y + height }]
-            self.addConvexPolyFilled(thin[0..], col, DRAW_JOIN_MITER)
-            return
-        }
-
-        if self.fringeScaleIsInteger && isTruncated(min.x) && isTruncated(min.y) && isTruncated(max.x)
-            && isTruncated(max.y) {
-            self.primReserve(6, 4)
-            self.primRect(min, max, col)
-            return
-        }
-
-        local points: [Vec2; 4] = [min, Vec2 { x: max.x, y: min.y }, max, Vec2 { x: min.x, y: max.y }]
-        self.addConvexPolyFilled(points[0..], col, DRAW_JOIN_MITER)
-    }
-
-    /// Corners in the order top-left, top-right, bottom-right, bottom-left.
-    fn addRectFilledMultiColor(self, min: Vec2, max: Vec2, upperLeft: u32, upperRight: u32, bottomRight: u32,
-        bottomLeft: u32) {
-        if ((upperLeft | upperRight | bottomRight | bottomLeft) & COL32_A_MASK) == 0 { return }
-        local uv = self.data.texUvWhitePixel
-        self.primReserve(6, 4)
+    /// PrimQuadUV, after `primReserve(6, 4)`.
+    fn primQuadUv(self, a: Vec2, b: Vec2, c: Vec2, d: Vec2, uvA: Vec2, uvB: Vec2, uvC: Vec2, uvD: Vec2, col: u32) {
         local idx = self.vtxCurrentIdx
         self.writeTri(idx, idx + 1, idx + 2)
         self.writeTri(idx, idx + 2, idx + 3)
-        self.writeVtx(min.x, min.y, uv, upperLeft)
-        self.writeVtx(max.x, min.y, uv, upperRight)
-        self.writeVtx(max.x, max.y, uv, bottomRight)
-        self.writeVtx(min.x, max.y, uv, bottomLeft)
+        self.writeVtx(a.x, a.y, uvA, col)
+        self.writeVtx(b.x, b.y, uvB, col)
+        self.writeVtx(c.x, c.y, uvC, col)
+        self.writeVtx(d.x, d.y, uvD, col)
     }
 
-    fn addTriangleFilled(self, p1: Vec2, p2: Vec2, p3: Vec2, col: u32) {
-        if (col & COL32_A_MASK) == 0 { return }
-        local points: [Vec2; 3] = [p1, p2, p3]
-        self.addConvexPolyFilled(points[0..], col)
-    }
-
-    /// The points of a convex polygon, clockwise.
-    fn addConvexPolyFilled(self, points: []Vec2, col: u32, flags: u32 = 0) {
-        local count = points.len
-        if count < 3 || (col & COL32_A_MASK) == 0 { return }
-
-        local uv = self.data.texUvWhitePixel
-        flags |= self.flags
-        if (flags & DRAW_AA_FILL) == 0 {
-            self.primReserve((count - 2) * 3, count)
-            local base = self.vtxCurrentIdx
-            for i in 0..count { self.writeVtx(points[i].x, points[i].y, uv, col) }
-            for i in 2..count { self.writeTri(base, base + i as u32 - 1, base + i as u32) }
-            return
-        }
-
-        // Anti-aliased fill.
-        local halfAa = self.fringeScale * 0.5
-        local colTrans = col & ~COL32_A_MASK
-        local mitersOnly = (flags & DRAW_JOIN_MITER) != 0
-        local miterLimitSqr = POLYLINE_MITER_LIMIT * POLYLINE_MITER_LIMIT
-
-        local idxCount = ((count - 2) + count * 2 + POLYLINE_CONVEX_POLY_MAX_BEVELS) * 3
-        local vtxCount = count * 2 + POLYLINE_CONVEX_POLY_MAX_BEVELS
-        self.primReserve(idxCount, vtxCount)
-        local startVtx = self.vtxWrite
-        local startIdx = self.idxWrite
-
-        // Normals in the first `count` entries of the temporary buffer, squared segment lengths in the next ones.
-        self.data.tempBuffer.clear()
-        for _ in 0..count * 2 { self.data.tempBuffer.push(Vec2 {}) }
-        local i0 = count - 1
-        for i1 in 0..count {
-            local p0 = points[i0]
-            local p1 = points[i1]
-            local dx = p1.x - p0.x
-            local dy = p1.y - p0.y
-            local d2 = dx * dx + dy * dy
-            if d2 > 0.0 {
-                local invLen = rsqrtPrecise(d2)
-                dx *= invLen
-                dy *= invLen
-            }
-            *self.data.tempBuffer.get(i0) = Vec2 { x: dy, y: -dx }
-            self.data.tempBuffer.get(count + i0).x = d2
-            i0 = i1
-        }
-
-        local vtxInnerIdx = self.vtxCurrentIdx
-        local innerVtx = self.vtxWrite
-        self.vtxWrite += count
-        self.vtxCurrentIdx += count as u32
-
-        // The last outer vertex, not known yet: patched below.
-        local prevOuterIdx: u32 = 0
-        local bevelCount: usize = 0
-        i0 = count - 1
-        for i1 in 0..count {
-            local p1 = points[i1]
-            local n0 = *self.data.tempBuffer.get(i0)
-            local n1 = *self.data.tempBuffer.get(i1)
-
-            local cosTheta = n0.x * n1.x + n0.y * n1.y
-            local miterScale = minF(1000.0, 1.0 / (1.0 + maxF(POLYLINE_MITER_ANGLE_LIMIT, cosTheta)))
-            local offsetX: f32 = 0.0
-            local offsetY: f32 = 0.0
-            local bevel = false
-            if mitersOnly {
-                offsetX = (n0.x + n1.x) * miterScale * halfAa
-                offsetY = (n0.y + n1.y) * miterScale * halfAa
-            } else {
-                offsetX = (n0.x + n1.x) * miterScale
-                offsetY = (n0.y + n1.y) * miterScale
-                local distanceSqr = offsetX * offsetX + offsetY * offsetY
-                bevel = distanceSqr > miterLimitSqr
-                if bevel {
-                    // Keep the inner bevel inside the polygon.
-                    local limitSqr = maxF(self.data.tempBuffer.get(count + i0).x, self.data.tempBuffer.get(count + i1).x)
-                    local refDistSqr = distanceSqr * (halfAa * halfAa)
-                    if refDistSqr > limitSqr {
-                        local scale = sqrtF(limitSqr / refDistSqr)
-                        offsetX *= scale
-                        offsetY *= scale
-                    }
-                }
-                offsetX *= halfAa
-                offsetY *= halfAa
-            }
-
-            // Inner.
-            *self.vtxBuffer.get(innerVtx) = DrawVert {
-                pos: Vec2 { x: p1.x - offsetX, y: p1.y - offsetY }, uv: uv, col: col }
-            innerVtx += 1
-
-            local prevInnerIdx = vtxInnerIdx + i0 as u32
-            local innerIdx = vtxInnerIdx + i1 as u32
-            local outerIdx = self.vtxCurrentIdx
-
-            // Outer.
-            if bevel && bevelCount < POLYLINE_CONVEX_POLY_MAX_BEVELS {
-                bevelCount += 1
-                self.writeVtx(p1.x + n0.x * halfAa, p1.y + n0.y * halfAa, uv, colTrans)
-                self.writeVtx(p1.x + n1.x * halfAa, p1.y + n1.y * halfAa, uv, colTrans)
-                self.writeTri(prevOuterIdx, outerIdx, innerIdx)
-                self.writeTri(prevOuterIdx, innerIdx, prevInnerIdx)
-                self.writeTri(outerIdx, outerIdx + 1, innerIdx)
-                outerIdx += 1
-            } else {
-                self.writeVtx(p1.x + offsetX, p1.y + offsetY, uv, colTrans)
-                self.writeTri(prevOuterIdx, outerIdx, innerIdx)
-                self.writeTri(prevOuterIdx, innerIdx, prevInnerIdx)
-            }
-            prevOuterIdx = outerIdx
-            i0 = i1
-        }
-
-        // Close the first segment.
-        *self.idxBuffer.get(startIdx) = prevOuterIdx as u16
-        *self.idxBuffer.get(startIdx + 3) = prevOuterIdx as u16
-
-        // The fill.
-        for i in 2..count {
-            self.writeTri(vtxInnerIdx, vtxInnerIdx + i as u32 - 1, vtxInnerIdx + i as u32)
-        }
-
-        local idxUsed = self.idxWrite - startIdx
-        local vtxUsed = self.vtxWrite - startVtx
-        if idxUsed < idxCount || vtxUsed < vtxCount { self.primUnreserve(idxCount - idxUsed, vtxCount - vtxUsed) }
-    }
+    /// IM_HAS_ROUNDING: whether a radius is large enough to be rounded.
+    fn hasRounding(self, radius: f32) -> bool { return radius >= 0.25 * self.fringeScale }
 }
 
-fn sameRect(a: Vec4, b: Vec4) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
-
-/// ImAlphaMultiply, for `mul` from 0 to less than 1.
-fn alphaMultiply(col: u32, mul: f32) -> u32 {
-    local a = (col & COL32_A_MASK) >> 24
-    a = (a as f32 * mul) as u32
-    return (col & ~COL32_A_MASK) | (a << 24)
+fn sameVecBits(a: *Vec2, b: *Vec2) -> bool {
+    local x = a as *void as *u32
+    local y = b as *void as *u32
+    return x[0] == y[0] && x[1] == y[1]
 }
+
+#if test
+from "std" import assert
+
+/// Whether one more `pushDrawFlag` panics.
+fn pushRefused(list: *DrawList) -> bool {
+    try {
+        list.pushDrawFlag(DRAW_AA_LINES, false)
+    } catch e {
+        return true
+    }
+    return false
+}
+
+@test fn theDrawFlagsStackIsThreeDeep() {
+    local shared = new DrawListSharedData()
+    defer delete shared
+    local list = new DrawList(shared)
+    defer delete list
+    list.resetForNewFrame()
+    for _ in 0..3 { assert!(!pushRefused(list)) }
+    assert!(pushRefused(list))
+    for _ in 0..3 { list.popDrawFlag() }
+    assert!(list.flags == shared.initialDrawFlags)
+}
+#endif

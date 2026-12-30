@@ -1,0 +1,307 @@
+// The paths of ImDrawList: arcs, elliptical arcs, Bezier curves and rounded rectangles.
+
+from "std" import assert, Vec
+from "../core/types" import Vec2, PI, minF, maxF, floorF, ceilF, cosF, sinF, absF, minI, maxI, clampI
+from "list" import DrawList, ARC_FAST_TABLE_SIZE, ARC_FAST_SAMPLE_MAX, DRAW_ROUND_TOP_LEFT, DRAW_ROUND_TOP_RIGHT,
+    DRAW_ROUND_BOTTOM_LEFT, DRAW_ROUND_BOTTOM_RIGHT, DRAW_ROUND_NONE, DRAW_ROUND_ALL, DRAW_ROUND_TOP,
+    DRAW_ROUND_BOTTOM, DRAW_ROUND_LEFT, DRAW_ROUND_RIGHT, DRAW_ROUND_MASK
+
+/// CalcCornerArcStepAndCount: the step in the table and the number of steps of a 90 degree arc.
+export fn calcCornerArcStepAndCount(segmentCount: i32) -> (i32, i32) {
+    local arcStep = clampI(ARC_FAST_SAMPLE_MAX / segmentCount, 1, ARC_FAST_TABLE_SIZE / 4)
+    local arcStepCount = (ARC_FAST_TABLE_SIZE / 4) / arcStep
+    // The step must be able to walk the 90 degrees.
+    if arcStep * arcStepCount != ARC_FAST_TABLE_SIZE / 4 { arcStep = (ARC_FAST_TABLE_SIZE / 4) / arcStepCount }
+    return (arcStep, arcStepCount)
+}
+
+/// The point of the table at `sample`, scaled to the circle.
+fn pushSample(list: *DrawList, center: Vec2, radius: f32, sample: i32) {
+    local s = list.data.arcFastVtx[sample as usize]
+    list.path.push(Vec2 { x: center.x + s.x * radius, y: center.y + s.y * radius })
+}
+
+/// _PathArcToFastEx: from sample `aMinSample` to `aMaxSample` of the table. A step of 0 is chosen by the radius.
+export fn pathArcToFastEx(list: *DrawList, center: Vec2, radius: f32, aMinSample: i32, aMaxSample: i32, aStep: i32) {
+    if !list.hasRounding(radius) {
+        list.path.push(center)
+        return
+    }
+
+    if aStep <= 0 {
+        // Already in range.
+        local (step, _) = calcCornerArcStepAndCount(list.calcCircleAutoSegmentCount(radius))
+        aStep = step
+    } else {
+        // Never more than a quarter of the circle.
+        aStep = clampI(aStep, 1, ARC_FAST_TABLE_SIZE / 4)
+    }
+
+    local sampleRange = aMaxSample - aMinSample
+    if sampleRange < 0 { sampleRange = -sampleRange }
+    local aNextStep = aStep
+
+    local extraMaxSample = false
+    if aStep > 1 {
+        local overstep = sampleRange % aStep
+        if overstep > 0 {
+            extraMaxSample = true
+            // Shorten the first step, to avoid one long line and a tiny one at the end.
+            if sampleRange > 0 { aStep -= (aStep - overstep) / 2 }
+        }
+    }
+
+    local sampleIndex = aMinSample
+    if sampleIndex < 0 || sampleIndex >= ARC_FAST_SAMPLE_MAX {
+        sampleIndex = sampleIndex % ARC_FAST_SAMPLE_MAX
+        if sampleIndex < 0 { sampleIndex += ARC_FAST_SAMPLE_MAX }
+    }
+
+    if aMaxSample >= aMinSample {
+        local a = aMinSample
+        while a <= aMaxSample {
+            // The step is at most a quarter, so one subtraction is enough.
+            if sampleIndex >= ARC_FAST_SAMPLE_MAX { sampleIndex -= ARC_FAST_SAMPLE_MAX }
+            pushSample(list, center, radius, sampleIndex)
+            a += aStep
+            sampleIndex += aStep
+            aStep = aNextStep
+        }
+    } else {
+        local a = aMinSample
+        while a >= aMaxSample {
+            if sampleIndex < 0 { sampleIndex += ARC_FAST_SAMPLE_MAX }
+            pushSample(list, center, radius, sampleIndex)
+            a -= aStep
+            sampleIndex -= aStep
+            aStep = aNextStep
+        }
+    }
+
+    if extraMaxSample {
+        local normalizedMaxSample = aMaxSample % ARC_FAST_SAMPLE_MAX
+        if normalizedMaxSample < 0 { normalizedMaxSample += ARC_FAST_SAMPLE_MAX }
+        pushSample(list, center, radius, normalizedMaxSample)
+    }
+}
+
+/// _PathArcToN: `numSegments` + 1 points, with both `aMin` and `aMax`.
+export fn pathArcToN(list: *DrawList, center: Vec2, radius: f32, aMin: f32, aMax: f32, numSegments: i32) {
+    if !list.hasRounding(radius) {
+        list.path.push(center)
+        return
+    }
+
+    for i in 0..=numSegments {
+        local a = aMin + (i as f32 / numSegments as f32) * (aMax - aMin)
+        list.path.push(Vec2 { x: center.x + cosF(a) * radius, y: center.y + sinF(a) * radius })
+    }
+}
+
+/// PathArcToFast.
+export fn pathArcToFast(list: *DrawList, center: Vec2, radius: f32, aMinOf12: i32, aMaxOf12: i32) {
+    if !list.hasRounding(radius) {
+        list.path.push(center)
+        return
+    }
+    pathArcToFastEx(list, center, radius, aMinOf12 * ARC_FAST_SAMPLE_MAX / 12, aMaxOf12 * ARC_FAST_SAMPLE_MAX / 12, 0)
+}
+
+/// PathArcTo.
+export fn pathArcTo(list: *DrawList, center: Vec2, radius: f32, aMin: f32, aMax: f32, numSegments: i32) {
+    if !list.hasRounding(radius) {
+        list.path.push(center)
+        return
+    }
+
+    if numSegments > 0 {
+        pathArcToN(list, center, radius, aMin, aMax, numSegments)
+        return
+    }
+
+    // Automatic segment count.
+    if radius <= list.data.arcFastRadiusCutoff {
+        local aIsReverse = aMax < aMin
+
+        // The count of the whole circle, matched to the directions of the table: the step between the samples.
+        local (arcStep, arcStepCount) = calcCornerArcStepAndCount(list.calcCircleAutoSegmentCount(radius))
+        local arcSegCount = arcStepCount * 4
+
+        // The samples of the table between the ends.
+        local aMinSampleF = arcSegCount as f32 * aMin / (PI * 2.0)
+        local aMaxSampleF = arcSegCount as f32 * aMax / (PI * 2.0)
+
+        local aMinSample = (aIsReverse ? floorF(aMinSampleF) as i32 : ceilF(aMinSampleF) as i32) * arcStep
+        local aMaxSample = (aIsReverse ? ceilF(aMaxSampleF) as i32 : floorF(aMaxSampleF) as i32) * arcStep
+        local aMidSamples = aIsReverse ? maxI(aMinSample - aMaxSample, 0) : maxI(aMaxSample - aMinSample, 0)
+
+        local aMinSegmentAngle = aMinSample as f32 * PI * 2.0 / ARC_FAST_SAMPLE_MAX as f32
+        local aMaxSegmentAngle = aMaxSample as f32 * PI * 2.0 / ARC_FAST_SAMPLE_MAX as f32
+        local aEmitStart = absF(aMinSegmentAngle - aMin) >= 0.00001
+        local aEmitEnd = absF(aMax - aMaxSegmentAngle) >= 0.00001
+
+        if aEmitStart {
+            list.path.push(Vec2 { x: center.x + cosF(aMin) * radius, y: center.y + sinF(aMin) * radius })
+        }
+        if aMidSamples > 0 { pathArcToFastEx(list, center, radius, aMinSample, aMaxSample, arcStep) }
+        if aEmitEnd {
+            list.path.push(Vec2 { x: center.x + cosF(aMax) * radius, y: center.y + sinF(aMax) * radius })
+        }
+    } else {
+        local arcLength = absF(aMax - aMin)
+        local circleSegmentCount = list.calcCircleAutoSegmentCount(radius)
+        local arcSegmentCount = maxI(ceilF(circleSegmentCount as f32 * arcLength / (PI * 2.0)) as i32, 1)
+        pathArcToN(list, center, radius, aMin, aMax, arcSegmentCount)
+    }
+}
+
+/// PathEllipticalArcTo.
+export fn pathEllipticalArcTo(list: *DrawList, center: Vec2, radius: Vec2, rot: f32, aMin: f32, aMax: f32,
+    numSegments: i32) {
+    if numSegments <= 0 {
+        numSegments = list.calcCircleAutoSegmentCount(maxF(radius.x, radius.y))   // a bit pessimistic
+    }
+
+    local cosRot = cosF(rot)
+    local sinRot = sinF(rot)
+    for i in 0..=numSegments {
+        local a = aMin + (i as f32 / numSegments as f32) * (aMax - aMin)
+        local point = Vec2 { x: cosF(a) * radius.x, y: sinF(a) * radius.y }
+        local relX = (point.x * cosRot) - (point.y * sinRot)
+        local relY = (point.x * sinRot) + (point.y * cosRot)
+        point.x = relX + center.x
+        point.y = relY + center.y
+        list.path.push(point)
+    }
+}
+
+/// ImBezierCubicCalc: the point at `t` of the cubic curve.
+export fn bezierCubicCalc(p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, t: f32) -> Vec2 {
+    local u = 1.0 - t
+    local w1 = u * u * u
+    local w2 = 3.0 * u * u * t
+    local w3 = 3.0 * u * t * t
+    local w4 = t * t * t
+    return Vec2 { x: w1 * p1.x + w2 * p2.x + w3 * p3.x + w4 * p4.x, y: w1 * p1.y + w2 * p2.y + w3 * p3.y + w4 * p4.y }
+}
+
+/// ImBezierQuadraticCalc.
+export fn bezierQuadraticCalc(p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> Vec2 {
+    local u = 1.0 - t
+    local w1 = u * u
+    local w2 = 2.0 * u * t
+    local w3 = t * t
+    return Vec2 { x: w1 * p1.x + w2 * p2.x + w3 * p3.x, y: w1 * p1.y + w2 * p2.y + w3 * p3.y }
+}
+
+/// PathBezierCubicCurveToCasteljau, which mimics ImBezierCubicClosestPointCasteljau of imgui.cpp.
+fn cubicCasteljau(path: *Vec<Vec2>, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, x4: f32, y4: f32,
+    maxErrorSqr: f32, level: i32) {
+    local dx = x4 - x1
+    local dy = y4 - y1
+    local d2 = (x2 - x4) * dy - (y2 - y4) * dx
+    local d3 = (x3 - x4) * dy - (y3 - y4) * dx
+    d2 = (d2 >= 0.0) ? d2 : -d2
+    d3 = (d3 >= 0.0) ? d3 : -d3
+    if (d2 + d3) * (d2 + d3) < maxErrorSqr * (dx * dx + dy * dy) {
+        path.push(Vec2 { x: x4, y: y4 })
+    } else if level < 10 {
+        local x12 = (x1 + x2) * 0.5
+        local y12 = (y1 + y2) * 0.5
+        local x23 = (x2 + x3) * 0.5
+        local y23 = (y2 + y3) * 0.5
+        local x34 = (x3 + x4) * 0.5
+        local y34 = (y3 + y4) * 0.5
+        local x123 = (x12 + x23) * 0.5
+        local y123 = (y12 + y23) * 0.5
+        local x234 = (x23 + x34) * 0.5
+        local y234 = (y23 + y34) * 0.5
+        local x1234 = (x123 + x234) * 0.5
+        local y1234 = (y123 + y234) * 0.5
+        cubicCasteljau(path, x1, y1, x12, y12, x123, y123, x1234, y1234, maxErrorSqr, level + 1)
+        cubicCasteljau(path, x1234, y1234, x234, y234, x34, y34, x4, y4, maxErrorSqr, level + 1)
+    }
+}
+
+/// PathBezierQuadraticCurveToCasteljau.
+fn quadraticCasteljau(path: *Vec<Vec2>, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, maxErrorSqr: f32,
+    level: i32) {
+    local dx = x3 - x1
+    local dy = y3 - y1
+    local det = (x2 - x3) * dy - (y2 - y3) * dx
+    if det * det * 4.0 < maxErrorSqr * (dx * dx + dy * dy) {
+        path.push(Vec2 { x: x3, y: y3 })
+    } else if level < 10 {
+        local x12 = (x1 + x2) * 0.5
+        local y12 = (y1 + y2) * 0.5
+        local x23 = (x2 + x3) * 0.5
+        local y23 = (y2 + y3) * 0.5
+        local x123 = (x12 + x23) * 0.5
+        local y123 = (y12 + y23) * 0.5
+        quadraticCasteljau(path, x1, y1, x12, y12, x123, y123, maxErrorSqr, level + 1)
+        quadraticCasteljau(path, x123, y123, x23, y23, x3, y3, maxErrorSqr, level + 1)
+    }
+}
+
+/// The square of the curve tolerance in the units of the list.
+fn curveMaxErrorSqr(list: *DrawList) -> f32 {
+    assert!(list.data.curveTessellationMaxError > 0.0)
+    local maxError = list.data.curveTessellationMaxError * list.fringeScale
+    return maxError * maxError
+}
+
+/// PathBezierCubicCurveTo.
+export fn pathBezierCubicCurveTo(list: *DrawList, p2: Vec2, p3: Vec2, p4: Vec2, numSegments: i32) {
+    local p1 = *list.path.last()
+    if numSegments == 0 {
+        cubicCasteljau(&list.path, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y, p4.x, p4.y, curveMaxErrorSqr(list), 0)
+    } else {
+        local tStep = 1.0 / numSegments as f32
+        for iStep in 1..=numSegments { list.path.push(bezierCubicCalc(p1, p2, p3, p4, tStep * iStep as f32)) }
+    }
+}
+
+/// PathBezierQuadraticCurveTo.
+export fn pathBezierQuadraticCurveTo(list: *DrawList, p2: Vec2, p3: Vec2, numSegments: i32) {
+    local p1 = *list.path.last()
+    if numSegments == 0 {
+        quadraticCasteljau(&list.path, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y, curveMaxErrorSqr(list), 0)
+    } else {
+        local tStep = 1.0 / numSegments as f32
+        for iStep in 1..=numSegments { list.path.push(bezierQuadraticCalc(p1, p2, p3, tStep * iStep as f32)) }
+    }
+}
+
+/// The largest rounding a rectangle of this size takes: two rounded corners on a side halve it.
+export fn limitRounding(rounding: f32, width: f32, height: f32, flags: u32) -> f32 {
+    local twoX = (flags & DRAW_ROUND_TOP) == DRAW_ROUND_TOP || (flags & DRAW_ROUND_BOTTOM) == DRAW_ROUND_BOTTOM
+    local halfX: f32 = twoX ? 0.5 : 1.0
+    rounding = minF(rounding, absF(width) * halfX - 1.0)
+    local twoY = (flags & DRAW_ROUND_LEFT) == DRAW_ROUND_LEFT || (flags & DRAW_ROUND_RIGHT) == DRAW_ROUND_RIGHT
+    local halfY: f32 = twoY ? 0.5 : 1.0
+    return minF(rounding, absF(height) * halfY - 1.0)
+}
+
+/// PathRect.
+export fn pathRect(list: *DrawList, a: Vec2, b: Vec2, rounding: f32, flags: u32) {
+    local hasRounding = list.hasRounding(rounding)
+    if hasRounding {
+        if (flags & DRAW_ROUND_MASK) == 0 { flags |= DRAW_ROUND_ALL }
+        rounding = limitRounding(rounding, b.x - a.x, b.y - a.y, flags)
+    }
+    if !hasRounding || (flags & DRAW_ROUND_MASK) == DRAW_ROUND_NONE {
+        list.pathLineTo(a)
+        list.pathLineTo(Vec2 { x: b.x, y: a.y })
+        list.pathLineTo(b)
+        list.pathLineTo(Vec2 { x: a.x, y: b.y })
+    } else {
+        local roundingTl: f32 = (flags & DRAW_ROUND_TOP_LEFT) != 0 ? rounding : 0.0
+        local roundingTr: f32 = (flags & DRAW_ROUND_TOP_RIGHT) != 0 ? rounding : 0.0
+        local roundingBr: f32 = (flags & DRAW_ROUND_BOTTOM_RIGHT) != 0 ? rounding : 0.0
+        local roundingBl: f32 = (flags & DRAW_ROUND_BOTTOM_LEFT) != 0 ? rounding : 0.0
+        pathArcToFast(list, Vec2 { x: a.x + roundingTl, y: a.y + roundingTl }, roundingTl, 6, 9)
+        pathArcToFast(list, Vec2 { x: b.x - roundingTr, y: a.y + roundingTr }, roundingTr, 9, 12)
+        pathArcToFast(list, Vec2 { x: b.x - roundingBr, y: b.y - roundingBr }, roundingBr, 0, 3)
+        pathArcToFast(list, Vec2 { x: a.x + roundingBl, y: b.y - roundingBl }, roundingBl, 3, 6)
+    }
+}

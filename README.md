@@ -6,10 +6,11 @@ A port of Dear ImGui, the immediate-mode graphical user interface library, for [
 
 ## Status
 
-The port has just started and has no release yet. It has a part of `ImDrawList` (filled rectangles, triangles, convex
-polygons, images, text, clip rectangles, callbacks), the font atlas with the default fonts, the mouse events of
-`ImGuiIO`, a platform backend on [xl-window](https://github.com/hasirciogluhq/xl-window) and a Metal renderer with
-textures. There are no widgets yet.
+The port has just started and has no release yet. It has `ImDrawList` (lines and polylines, rectangles with rounding,
+circles, ellipses, Bezier curves, concave polygons, images, text, clip rectangles, channels, callbacks), the font atlas
+with the default fonts, the mouse events of `ImGuiIO`, a platform backend on
+[xl-window](https://github.com/hasirciogluhq/xl-window) and a Metal renderer with textures. There are no widgets
+yet.
 
 On a Mac:
 

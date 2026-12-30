@@ -1,15 +1,19 @@
 // ImDrawData: what a renderer draws in one frame.
 
-from "std" import Vec
-from "../core/types" import Vec2
-from "list" import DrawList
+from "std" import assert, Vec
+from "../core/types" import Vec2, Vec4
+from "list" import DrawList, DrawVert, DRAW_USE_VTX_OFFSET
 from "texture" import TextureData
 
 export class DrawData {
+    /// Whether the frame is complete; the program sets it.
+    valid: bool
+    /// The frame it was made in; the program sets it.
+    frameCount: i32
+    totalIdxCount: usize
+    totalVtxCount: usize
     /// Not owned: the lists live longer than the frame.
     cmdLists: Vec<*DrawList>
-    totalVtxCount: usize
-    totalIdxCount: usize
     /// The top-left of the visible area, in logical units.
     displayPos: Vec2
     displaySize: Vec2
@@ -18,29 +22,139 @@ export class DrawData {
     textures: *Vec<*TextureData>
 
     fn init(self) {
-        self.framebufferScale = Vec2 { x: 1.0, y: 1.0 }
+        self.clear()
     }
 
-    /// Empties it for a new frame.
+    /// Empties it for a new frame: the display fields and `textures` must be set again.
     fn clear(self) {
-        self.cmdLists.clear()
-        self.totalVtxCount = 0
+        self.valid = false
+        self.frameCount = 0
         self.totalIdxCount = 0
+        self.totalVtxCount = 0
+        self.cmdLists.clear()
+        self.displayPos = Vec2 { x: 0.0, y: 0.0 }
+        self.displaySize = Vec2 { x: 0.0, y: 0.0 }
+        self.framebufferScale = Vec2 { x: 0.0, y: 0.0 }
+        self.textures = nil
     }
 
-    /// Adds a finished list. A list with nothing to draw is left out.
+    /// Adds a finished list. A list with nothing to draw is left out. It panics for a list whose reservations and
+    /// vertices disagree, or with more than 64K vertices and without `DRAW_USE_VTX_OFFSET`.
     fn addDrawList(self, list: *DrawList) {
         list.popUnusedDrawCmd()
-        if list.cmdBuffer.length() == 0 { return }
-        // Now the data of the callbacks stays where it is.
+        addDrawListToDrawDataEx(self as *DrawData, &self.cmdLists, list)
+    }
+
+    /// DeIndexAllBuffers: one vertex for each index, for a renderer without indices.
+    fn deIndexAllBuffers(self) {
+        self.totalVtxCount = 0
+        self.totalIdxCount = 0
+        for n in 0..self.cmdLists.length() {
+            local list: *DrawList = *self.cmdLists.get(n)
+            if list.idxBuffer.length() == 0 { continue }
+            local vertices = Vec<DrawVert>()
+            for j in 0..list.idxBuffer.length() {
+                vertices.push(*list.vtxBuffer.get(*list.idxBuffer.get(j) as usize))
+            }
+            list.vtxBuffer = vertices
+            list.idxBuffer.clear()
+            self.totalVtxCount += list.vtxBuffer.length()
+        }
+    }
+
+    /// ScaleClipRects: for an output at another scale than `displaySize`.
+    fn scaleClipRects(self, fbScale: Vec2) {
+        for n in 0..self.cmdLists.length() {
+            local list: *DrawList = *self.cmdLists.get(n)
+            for i in 0..list.cmdBuffer.length() {
+                local cmd = list.cmdBuffer.get(i)
+                cmd.clipRect = Vec4 { x: cmd.clipRect.x * fbScale.x, y: cmd.clipRect.y * fbScale.y,
+                    z: cmd.clipRect.z * fbScale.x, w: cmd.clipRect.w * fbScale.y }
+            }
+        }
+    }
+}
+
+/// AddDrawListToDrawDataEx. `outList` is `drawData.cmdLists`, or a list that is added to it later.
+export fn addDrawListToDrawDataEx(drawData: *DrawData, outList: *Vec<*DrawList>, list: *DrawList) {
+    local commands = list.cmdBuffer.length()
+    if commands == 0 { return }
+    if commands == 1 && list.cmdBuffer.get(0).elemCount == 0 && list.cmdBuffer.get(0).userCallback == nil { return }
+
+    // The reservations and the written primitives must agree.
+    assert!(list.vtxBuffer.length() == 0 || list.vtxWrite == list.vtxBuffer.length())
+    assert!(list.idxBuffer.length() == 0 || list.idxWrite == list.idxBuffer.length())
+    if (list.flags & DRAW_USE_VTX_OFFSET) == 0 {
+        assert!(list.vtxCurrentIdx as usize == list.vtxBuffer.length())
+    }
+    assert!(list.vtxCurrentIdx < (1 << 16), "Too many vertices in DrawList using 16-bit indices.")
+
+    // Now the data of the callbacks stays where it is.
+    if list.callbacksData.length() > 0 {
         for i in 0..list.cmdBuffer.length() {
             local cmd = list.cmdBuffer.get(i)
-            if cmd.userCallback != nil && cmd.userCallbackDataSize > 0 {
+            if cmd.userCallback != nil && cmd.userCallbackDataOffset != -1 && cmd.userCallbackDataSize > 0 {
                 cmd.userCallbackData = list.callbacksData.get(cmd.userCallbackDataOffset as usize) as *void
             }
         }
-        self.cmdLists.push(list)
-        self.totalVtxCount += list.vtxBuffer.length()
-        self.totalIdxCount += list.idxBuffer.length()
     }
+
+    outList.push(list)
+    drawData.totalVtxCount += list.vtxBuffer.length()
+    drawData.totalIdxCount += list.idxBuffer.length()
 }
+
+#if test
+from "std" import assert
+from "list" import DrawListSharedData
+
+/// Whether adding `list` to `data` panics.
+fn refuses(data: *DrawData, list: *DrawList) -> bool {
+    try {
+        data.addDrawList(list)
+    } catch e {
+        return true
+    }
+    return false
+}
+
+@test fn moreThan64kVerticesNeedTheVertexOffset() {
+    local shared = new DrawListSharedData()
+    defer delete shared
+    local list = new DrawList(shared)
+    defer delete list
+    local data = new DrawData()
+    defer delete data
+
+    list.resetForNewFrame()
+    list.primReserve(0, 1 << 16)
+    for _ in 0..1 << 16 { list.primWriteVtx(Vec2 {}, Vec2 {}, 0) }
+    list.primReserve(3, 0)
+    for _ in 0..3 { list.primWriteIdx(0) }
+    assert!(refuses(data, list))
+    assert!(data.cmdLists.length() == 0)
+
+    list.resetForNewFrame()
+    list.flags |= DRAW_USE_VTX_OFFSET
+    for _ in 0..20000 {
+        list.primReserve(6, 4)
+        list.primRect(Vec2 {}, Vec2 { x: 1.0, y: 1.0 }, 0xFFFFFFFF)
+    }
+    assert!(!refuses(data, list))
+    assert!(data.totalVtxCount == 80000 && list.cmdBuffer.length() == 2)
+}
+
+@test fn aReservationThatIsNotFilledIsRefused() {
+    local shared = new DrawListSharedData()
+    defer delete shared
+    local list = new DrawList(shared)
+    defer delete list
+    local data = new DrawData()
+    defer delete data
+
+    assert!(data.framebufferScale.x == 0.0)
+    list.resetForNewFrame()
+    list.primReserve(6, 4)
+    assert!(refuses(data, list))
+}
+#endif

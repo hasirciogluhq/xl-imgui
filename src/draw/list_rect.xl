@@ -1,0 +1,495 @@
+// The rectangles of ImDrawList: borders and fills, with rounding by paths, by special meshes or by the corners baked in
+// the atlas.
+
+from "std" import assert, Vec
+from "../core/types" import Vec2, Vec4, COL32_A_MASK, minF, maxF, isTruncated
+from "list" import DrawList, DrawVert, ARC_FAST_TABLE_SIZE, DRAW_ROUND_TOP_LEFT, DRAW_ROUND_TOP_RIGHT,
+    DRAW_ROUND_BOTTOM_LEFT, DRAW_ROUND_BOTTOM_RIGHT, DRAW_ROUND_NONE, DRAW_ROUND_ALL, DRAW_ROUND_MASK, DRAW_CLOSED,
+    DRAW_JOIN_MITER, DRAW_AA_FILL, DRAW_AA_LINES, DRAW_STROKE_INSIDE, DRAW_STROKE_CENTER, DRAW_STROKE_CENTER_BIASED,
+    DRAW_STROKE_OUTSIDE, DRAW_STROKE_LEGACY, DRAW_STROKE_MASK, DRAW_USE_TEX_FOR_ROUND_CORNERS,
+    DRAW_ALLOW_TEX_FOR_ROUND_CORNERS, DRAW_INVALID_MASK
+from "list_internal" import strokePosition, alphaMultiply
+from "list_polyline" import addPolyline, selectLineTexture, calculateCenterBiasedOffset
+from "list_convex" import addConvexPolyFilled
+from "list_path" import pathRect, pathArcToFast, calcCornerArcStepAndCount, limitRounding
+from "font_internal" import TEX_CORNERS_ROUNDING_MAX, TEX_CORNERS_THICKNESS_MAX
+
+/// _AddRectBaked: the border of a rectangle with rounded corners from the atlas. `r` is the size of a corner and `t`
+/// the thickness.
+fn addRectBaked(list: *DrawList, min: Vec2, max: Vec2, col: u32, r: f32, t: f32, texUvs: Vec4, flags: u32) {
+    local uvTl = Vec2 { x: texUvs.x, y: texUvs.y }
+    local uvTr = Vec2 { x: texUvs.z, y: texUvs.y }
+    local uvBr = Vec2 { x: texUvs.z, y: texUvs.w }
+    local uvBl = Vec2 { x: texUvs.x, y: texUvs.w }
+
+    local idxAllocated: usize = 8 * 2 * 3
+    local vtxAllocated: usize = 8 * 4
+    list.primReserve(idxAllocated, vtxAllocated)
+    local startVtx = list.vtxWrite
+    local startIdx = list.idxWrite
+
+    if (flags & DRAW_ROUND_TOP_LEFT) != 0 {
+        local idx = list.vtxCurrentIdx
+        list.writeVtx(min.x, min.y, uvTl, col)
+        list.writeVtx(min.x + r, min.y, uvTr, col)
+        list.writeVtx(min.x + r, min.y + r, uvBr, col)
+        list.writeVtx(min.x, min.y + r, uvBl, col)
+        list.writeTri(idx + 0, idx + 1, idx + 2)
+        list.writeTri(idx + 0, idx + 2, idx + 3)
+    }
+
+    if (flags & DRAW_ROUND_TOP_RIGHT) != 0 {
+        local idx = list.vtxCurrentIdx
+        list.writeVtx(max.x - r, min.y, uvTr, col)
+        list.writeVtx(max.x, min.y, uvTl, col)
+        list.writeVtx(max.x, min.y + r, uvBl, col)
+        list.writeVtx(max.x - r, min.y + r, uvBr, col)
+        list.writeTri(idx + 0, idx + 1, idx + 2)
+        list.writeTri(idx + 0, idx + 2, idx + 3)
+    }
+
+    if (flags & DRAW_ROUND_BOTTOM_RIGHT) != 0 {
+        local idx = list.vtxCurrentIdx
+        list.writeVtx(max.x - r, max.y - r, uvBr, col)
+        list.writeVtx(max.x, max.y - r, uvBl, col)
+        list.writeVtx(max.x, max.y, uvTl, col)
+        list.writeVtx(max.x - r, max.y, uvTr, col)
+        list.writeTri(idx + 0, idx + 1, idx + 2)
+        list.writeTri(idx + 0, idx + 2, idx + 3)
+    }
+
+    if (flags & DRAW_ROUND_BOTTOM_LEFT) != 0 {
+        local idx = list.vtxCurrentIdx
+        list.writeVtx(min.x, max.y - r, uvBl, col)
+        list.writeVtx(min.x + r, max.y - r, uvBr, col)
+        list.writeVtx(min.x + r, max.y, uvTr, col)
+        list.writeVtx(min.x, max.y, uvTl, col)
+        list.writeTri(idx + 0, idx + 1, idx + 2)
+        list.writeTri(idx + 0, idx + 2, idx + 3)
+    }
+
+    local rTl: f32 = (flags & DRAW_ROUND_TOP_LEFT) != 0 ? r : 0.0
+    local rTr: f32 = (flags & DRAW_ROUND_TOP_RIGHT) != 0 ? r : 0.0
+    local rBr: f32 = (flags & DRAW_ROUND_BOTTOM_RIGHT) != 0 ? r : 0.0
+    local rBl: f32 = (flags & DRAW_ROUND_BOTTOM_LEFT) != 0 ? r : 0.0
+    local opaqueUv = list.data.texUvWhitePixel
+
+    // Top.
+    local idx = list.vtxCurrentIdx
+    local x0 = min.x + rTl
+    local x1 = max.x - rTr
+    list.writeVtx(x0, min.y, opaqueUv, col)
+    list.writeVtx(x1, min.y, opaqueUv, col)
+    list.writeVtx(x1, min.y + t, opaqueUv, col)
+    list.writeVtx(x0, min.y + t, opaqueUv, col)
+    list.writeTri(idx + 0, idx + 1, idx + 2)
+    list.writeTri(idx + 0, idx + 2, idx + 3)
+
+    // Left.
+    idx = list.vtxCurrentIdx
+    local y0 = min.y + maxF(rTl, t)
+    local y1 = max.y - maxF(rBl, t)
+    list.writeVtx(min.x, y0, opaqueUv, col)
+    list.writeVtx(min.x + t, y0, opaqueUv, col)
+    list.writeVtx(min.x + t, y1, opaqueUv, col)
+    list.writeVtx(min.x, y1, opaqueUv, col)
+    list.writeTri(idx + 0, idx + 1, idx + 2)
+    list.writeTri(idx + 0, idx + 2, idx + 3)
+
+    // Right.
+    idx = list.vtxCurrentIdx
+    y0 = min.y + maxF(rTr, t)
+    y1 = max.y - maxF(rBr, t)
+    list.writeVtx(max.x - t, y0, opaqueUv, col)
+    list.writeVtx(max.x, y0, opaqueUv, col)
+    list.writeVtx(max.x, y1, opaqueUv, col)
+    list.writeVtx(max.x - t, y1, opaqueUv, col)
+    list.writeTri(idx + 0, idx + 1, idx + 2)
+    list.writeTri(idx + 0, idx + 2, idx + 3)
+
+    // Bottom.
+    idx = list.vtxCurrentIdx
+    x0 = min.x + rBl
+    x1 = max.x - rBr
+    list.writeVtx(x0, max.y - t, opaqueUv, col)
+    list.writeVtx(x1, max.y - t, opaqueUv, col)
+    list.writeVtx(x1, max.y, opaqueUv, col)
+    list.writeVtx(x0, max.y, opaqueUv, col)
+    list.writeTri(idx + 0, idx + 1, idx + 2)
+    list.writeTri(idx + 0, idx + 2, idx + 3)
+
+    local idxUsed = list.idxWrite - startIdx
+    local vtxUsed = list.vtxWrite - startVtx
+    if idxUsed < idxAllocated || vtxUsed < vtxAllocated {
+        list.primUnreserve(idxAllocated - idxUsed, vtxAllocated - vtxUsed)
+    }
+}
+
+/// _AddRectTinyRounding: a border thicker than the rounding, inside the rectangle. A polyline would fold at the corners
+/// and leave marks with a transparent color.
+fn addRectTinyRounding(list: *DrawList, min: Vec2, max: Vec2, col: u32, rounding: f32, thickness: f32, flags: u32) {
+    local screenThickness = thickness * list.invFringeScale
+    if screenThickness < 1.0 {
+        if screenThickness < 1.0 / 255.0 { return }
+        col = alphaMultiply(col, screenThickness)
+        screenThickness = 1.0
+        thickness = list.fringeScale
+    }
+
+    flags |= list.flags
+    local (outerUv, innerUv, fringe) = selectLineTexture(list, screenThickness, flags)
+
+    local (arcStep, arcStepCount) = calcCornerArcStepAndCount(list.calcCircleAutoSegmentCount(rounding))
+    local arcPointCount = arcStepCount + 1
+
+    local vtxCount = ((2 + arcPointCount) * 4 + 3) as usize
+    local idxCount = ((4 + arcPointCount - 1) * 4 * 3) as usize
+
+    list.primReserve(idxCount, vtxCount)
+    local startVtx = list.vtxWrite
+    local startIdx = list.idxWrite
+
+    local halfFringe = fringe * 0.5
+    local cornerOffset: [Vec2; 4] = [Vec2 { x: 1.0, y: 1.0 }, Vec2 { x: -1.0, y: 1.0 }, Vec2 { x: -1.0, y: -1.0 },
+        Vec2 { x: 1.0, y: -1.0 }]
+    local cornerFlags: [u32; 4] = [DRAW_ROUND_TOP_LEFT, DRAW_ROUND_TOP_RIGHT, DRAW_ROUND_BOTTOM_RIGHT,
+        DRAW_ROUND_BOTTOM_LEFT]
+    local cornerPos: [Vec2; 4] = [
+        Vec2 { x: min.x - halfFringe, y: min.y - halfFringe },
+        Vec2 { x: max.x + halfFringe, y: min.y - halfFringe },
+        Vec2 { x: max.x + halfFringe, y: max.y + halfFringe },
+        Vec2 { x: min.x - halfFringe, y: max.y + halfFringe }]
+    thickness += fringe
+    rounding += halfFringe
+
+    // The rounding may be a bit larger than the thickness; the stem stays inside the shape.
+    local stemOffset = minF(rounding, thickness)
+    local ratio = stemOffset / thickness
+    local stemUv = Vec2 { x: outerUv.x + (innerUv.x - outerUv.x) * ratio, y: outerUv.y }
+
+    // The previous vertices, copied from the last ones at the end.
+    local baseIdx = list.vtxCurrentIdx
+    list.writeVtx(0.0, 0.0, innerUv, col)
+    list.writeVtx(0.0, 0.0, stemUv, col)
+    list.writeVtx(0.0, 0.0, outerUv, col)
+
+    for corner in 0..4 as usize {
+        local outerX = cornerPos[corner].x
+        local outerY = cornerPos[corner].y
+        local stemX = outerX + cornerOffset[corner].x * stemOffset
+        local stemY = outerY + cornerOffset[corner].y * stemOffset
+        local innerX = outerX + cornerOffset[corner].x * thickness
+        local innerY = outerY + cornerOffset[corner].y * thickness
+        local isRounded = (flags & cornerFlags[corner]) != 0
+
+        local arcIdx = list.vtxCurrentIdx
+        if isRounded {
+            local centerX = outerX + cornerOffset[corner].x * rounding
+            local centerY = outerY + cornerOffset[corner].y * rounding
+            local a = (ARC_FAST_TABLE_SIZE / 4) * corner as i32
+            for _ in 0..arcPointCount {
+                local s = list.data.arcFastVtx[a as usize]
+                list.writeVtx(centerX - s.x * rounding, centerY - s.y * rounding, outerUv, col)
+                a = (a + arcStep) % ARC_FAST_TABLE_SIZE
+            }
+        } else {
+            list.writeVtx(outerX, outerY, outerUv, col)
+        }
+
+        local stemIdx = list.vtxCurrentIdx
+        list.writeVtx(stemX, stemY, stemUv, col)
+        local innerIdx = list.vtxCurrentIdx
+        list.writeVtx(innerX, innerY, innerUv, col)
+
+        // Arc.
+        if isRounded {
+            for i in 0..arcPointCount - 1 {
+                list.writeTri(stemIdx, arcIdx + i as u32, arcIdx + i as u32 + 1)
+            }
+        }
+
+        // Connect with the previous corner.
+        list.writeTri(baseIdx + 0, arcIdx, stemIdx)
+        list.writeTri(baseIdx + 0, stemIdx, baseIdx + 1)
+        list.writeTri(baseIdx + 1, stemIdx, innerIdx)
+        list.writeTri(baseIdx + 1, innerIdx, baseIdx + 2)
+
+        baseIdx = stemIdx - 1
+    }
+
+    // Close.
+    for i in 0..3 as usize {
+        local source = (list.cmdHeader.vtxOffset + baseIdx) as usize + i
+        *list.vtxBuffer.get(startVtx + i) = *list.vtxBuffer.get(source)
+    }
+
+    local idxUsed = list.idxWrite - startIdx
+    local vtxUsed = list.vtxWrite - startVtx
+    if idxUsed < idxCount || vtxUsed < vtxCount { list.primUnreserve(idxCount - idxUsed, vtxCount - vtxUsed) }
+}
+
+/// AddRect.
+export fn addRect(list: *DrawList, min: Vec2, max: Vec2, col: u32, rounding: f32, thickness: f32, flags: u32) {
+    assert!((flags & DRAW_INVALID_MASK) == 0, "Incorrect parameter. Did you swap 'thickness' and 'flags'?")
+
+    if (col & COL32_A_MASK) == 0 { return }
+
+    flags |= list.flags
+    local strokePos = strokePosition(flags, DRAW_STROKE_INSIDE)
+    if strokePos == DRAW_STROKE_LEGACY {
+        if (flags & DRAW_AA_LINES) != 0 {
+            pathRect(list, Vec2 { x: min.x + 0.50, y: min.y + 0.50 }, Vec2 { x: max.x - 0.50, y: max.y - 0.50 },
+                rounding, flags)
+        } else {
+            // A better lower-right corner and rounded shapes without anti-aliasing.
+            pathRect(list, Vec2 { x: min.x + 0.50, y: min.y + 0.50 }, Vec2 { x: max.x - 0.49, y: max.y - 0.49 },
+                rounding, flags)
+        }
+        list.pathStroke(col, thickness,
+            DRAW_CLOSED | DRAW_JOIN_MITER | DRAW_STROKE_CENTER | (flags & ~DRAW_STROKE_MASK))
+        return
+    }
+
+    local hasRounding = list.hasRounding(rounding)
+
+    // The outer boundary follows the stroke position.
+    local outerMin = min
+    local outerMax = max
+    local outerRounding = rounding
+
+    local offset: f32 = 0.0   // inside
+    if strokePos == DRAW_STROKE_CENTER {
+        offset = thickness * 0.5
+    } else if strokePos == DRAW_STROKE_CENTER_BIASED {
+        offset = calculateCenterBiasedOffset(list, thickness)
+    } else if strokePos == DRAW_STROKE_OUTSIDE {
+        offset = thickness
+    }
+    outerMin.x -= offset
+    outerMin.y -= offset
+    outerMax.x += offset
+    outerMax.y += offset
+    local added: f32 = hasRounding ? offset : 0.0
+    outerRounding += added
+
+    local width = outerMax.x - outerMin.x
+    local height = outerMax.y - outerMin.y
+    local halfMinDim = minF(width, height) * 0.5
+    if halfMinDim <= thickness {
+        // The border covers the whole rectangle.
+        addRectFilled(list, outerMin, outerMax, col, outerRounding, flags)
+        return
+    }
+
+    if (flags & DRAW_ROUND_MASK) == 0 { flags |= DRAW_ROUND_ALL }
+    if hasRounding { outerRounding = limitRounding(outerRounding, width, height, flags) }
+
+    local truncated = isTruncated(outerMin.x) && isTruncated(outerMin.y) && isTruncated(outerMax.x)
+        && isTruncated(outerMax.y) && isTruncated(outerRounding) && isTruncated(thickness)
+    if list.fringeScaleIsInteger && truncated {
+        local sRounding = (outerRounding * list.invFringeScale) as i32
+        local sThickness = (thickness * list.invFringeScale) as i32
+        if sThickness <= 0 { return }
+
+        if sRounding <= 0 || (flags & DRAW_ROUND_MASK) == DRAW_ROUND_NONE {
+            // Aligned to pixels and not rounded.
+            local opaqueUv = list.data.texUvWhitePixel
+            local t = sThickness as f32 * list.fringeScale
+
+            list.primReserve(8 * 3, 8)
+            local idx = list.vtxCurrentIdx
+            list.writeVtx(outerMin.x, outerMin.y, opaqueUv, col)
+            list.writeVtx(outerMin.x + t, outerMin.y + t, opaqueUv, col)
+            list.writeVtx(outerMax.x, outerMin.y, opaqueUv, col)
+            list.writeVtx(outerMax.x - t, outerMin.y + t, opaqueUv, col)
+            list.writeVtx(outerMax.x, outerMax.y, opaqueUv, col)
+            list.writeVtx(outerMax.x - t, outerMax.y - t, opaqueUv, col)
+            list.writeVtx(outerMin.x, outerMax.y, opaqueUv, col)
+            list.writeVtx(outerMin.x + t, outerMax.y - t, opaqueUv, col)
+
+            list.writeTri(idx + 0, idx + 3, idx + 1)
+            list.writeTri(idx + 0, idx + 2, idx + 3)
+
+            list.writeTri(idx + 2, idx + 5, idx + 3)
+            list.writeTri(idx + 2, idx + 4, idx + 5)
+
+            list.writeTri(idx + 4, idx + 7, idx + 5)
+            list.writeTri(idx + 4, idx + 6, idx + 7)
+
+            list.writeTri(idx + 6, idx + 1, idx + 7)
+            list.writeTri(idx + 6, idx + 0, idx + 1)
+            return
+        }
+        // The baked corners are anti-aliased, so they are not used without anti-aliasing.
+        local texCorners = DRAW_AA_LINES | DRAW_USE_TEX_FOR_ROUND_CORNERS | DRAW_ALLOW_TEX_FOR_ROUND_CORNERS
+        if (flags & texCorners) == texCorners && sThickness < TEX_CORNERS_THICKNESS_MAX
+            && sRounding <= TEX_CORNERS_ROUNDING_MAX {
+            local size = sRounding >= sThickness ? sRounding : sThickness   // as the baking does
+            local idx = (sThickness * TEX_CORNERS_ROUNDING_MAX) + sRounding - 1
+            addRectBaked(list, outerMin, outerMax, col, size as f32 * list.fringeScale, thickness,
+                list.data.texUvCorners[idx as usize], flags)
+            return
+        }
+    }
+
+    if !hasRounding || (flags & DRAW_ROUND_MASK) == DRAW_ROUND_NONE {
+        local points: [Vec2; 4] = [outerMin, Vec2 { x: outerMax.x, y: outerMin.y }, outerMax,
+            Vec2 { x: outerMin.x, y: outerMax.y }]
+        addPolyline(list, points[0..], col, thickness, DRAW_CLOSED | DRAW_JOIN_MITER | DRAW_STROKE_INSIDE, halfMinDim)
+        list.path.clear()
+    } else {
+        // The special mesh starts a bit early, to avoid overdraw in transparent shapes.
+        if thickness + (0.75 * list.fringeScale) > outerRounding {
+            addRectTinyRounding(list, outerMin, outerMax, col, outerRounding, thickness, flags)
+            return
+        }
+        local roundingTl: f32 = (flags & DRAW_ROUND_TOP_LEFT) != 0 ? outerRounding : 0.0
+        local roundingTr: f32 = (flags & DRAW_ROUND_TOP_RIGHT) != 0 ? outerRounding : 0.0
+        local roundingBr: f32 = (flags & DRAW_ROUND_BOTTOM_RIGHT) != 0 ? outerRounding : 0.0
+        local roundingBl: f32 = (flags & DRAW_ROUND_BOTTOM_LEFT) != 0 ? outerRounding : 0.0
+        pathArcToFast(list, Vec2 { x: outerMin.x + roundingTl, y: outerMin.y + roundingTl }, roundingTl, 6, 9)
+        pathArcToFast(list, Vec2 { x: outerMax.x - roundingTr, y: outerMin.y + roundingTr }, roundingTr, 9, 12)
+        pathArcToFast(list, Vec2 { x: outerMax.x - roundingBr, y: outerMax.y - roundingBr }, roundingBr, 0, 3)
+        pathArcToFast(list, Vec2 { x: outerMin.x + roundingBl, y: outerMax.y - roundingBl }, roundingBl, 3, 6)
+
+        addPolyline(list, list.path.asSlice(), col, thickness,
+            DRAW_CLOSED | DRAW_JOIN_MITER | DRAW_STROKE_INSIDE | (flags & ~DRAW_STROKE_MASK), halfMinDim)
+        list.path.clear()
+    }
+}
+
+/// _AddRectFilledBaked: a 9-slice whose corners are one baked corner, mirrored.
+fn addRectFilledBaked(list: *DrawList, min: Vec2, max: Vec2, col: u32, r: f32, texUvs: Vec4, flags: u32) {
+    local uvTl = Vec2 { x: texUvs.x, y: texUvs.y }
+    local uvTr = Vec2 { x: texUvs.z, y: texUvs.y }
+    local uvBr = Vec2 { x: texUvs.z, y: texUvs.w }
+    local uvBl = Vec2 { x: texUvs.x, y: texUvs.w }
+
+    list.primReserve(9 * 2 * 3, 4 * 4)
+
+    local rTl: f32 = (flags & DRAW_ROUND_TOP_LEFT) != 0 ? r : 0.0
+    local rTr: f32 = (flags & DRAW_ROUND_TOP_RIGHT) != 0 ? r : 0.0
+    local rBr: f32 = (flags & DRAW_ROUND_BOTTOM_RIGHT) != 0 ? r : 0.0
+    local rBl: f32 = (flags & DRAW_ROUND_BOTTOM_LEFT) != 0 ? r : 0.0
+
+    local idx = list.vtxCurrentIdx
+    list.writeVtx(min.x, min.y, uvTl, col)
+    list.writeVtx(min.x + rTl, min.y, uvTr, col)
+    list.writeVtx(max.x - rTr, min.y, uvTr, col)
+    list.writeVtx(max.x, min.y, uvTl, col)
+
+    list.writeVtx(min.x, min.y + rTl, uvBl, col)
+    list.writeVtx(min.x + rTl, min.y + rTl, uvBr, col)
+    list.writeVtx(max.x - rTr, min.y + rTr, uvBr, col)
+    list.writeVtx(max.x, min.y + rTr, uvBl, col)
+
+    list.writeVtx(min.x, max.y - rBl, uvBl, col)
+    list.writeVtx(min.x + rBl, max.y - rBl, uvBr, col)
+    list.writeVtx(max.x - rBr, max.y - rBr, uvBr, col)
+    list.writeVtx(max.x, max.y - rBr, uvBl, col)
+
+    list.writeVtx(min.x, max.y, uvTl, col)
+    list.writeVtx(min.x + rBl, max.y, uvTr, col)
+    list.writeVtx(max.x - rBr, max.y, uvTr, col)
+    list.writeVtx(max.x, max.y, uvTl, col)
+
+    for _ in 0..3 {
+        for _ in 0..3 {
+            list.writeTri(idx + 4, idx + 0, idx + 1)
+            list.writeTri(idx + 4, idx + 1, idx + 5)
+            idx += 1
+        }
+        idx += 1
+    }
+}
+
+/// AddRectFilled.
+export fn addRectFilled(list: *DrawList, min: Vec2, max: Vec2, col: u32, rounding: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    local width = max.x - min.x
+    local height = max.y - min.y
+    local minDim = minF(width, height)
+    flags |= list.flags
+
+    if (flags & DRAW_STROKE_MASK) == DRAW_STROKE_LEGACY && rounding < 0.5 {
+        list.primReserve(6, 4)
+        list.primRect(min, max, col)
+        return
+    }
+
+    // Smaller than a pixel in one dimension.
+    if minDim < list.fringeScale {
+        if minDim < (1.0 / 255.0) * list.fringeScale { return }
+        if width < list.fringeScale {
+            col = alphaMultiply(col, width * list.invFringeScale)
+            width = list.fringeScale
+        }
+        if height < list.fringeScale {
+            col = alphaMultiply(col, height * list.invFringeScale)
+            height = list.fringeScale
+        }
+        local thin: [Vec2; 4] = [min, Vec2 { x: min.x + width, y: min.y },
+            Vec2 { x: min.x + width, y: min.y + height }, Vec2 { x: min.x, y: min.y + height }]
+        addConvexPolyFilled(list, thin[0..], col, DRAW_JOIN_MITER)
+        return
+    }
+
+    local hasRounding = (flags & DRAW_ROUND_MASK) != DRAW_ROUND_NONE && list.hasRounding(rounding)
+    local truncated = isTruncated(min.x) && isTruncated(min.y) && isTruncated(max.x) && isTruncated(max.y)
+        && isTruncated(rounding)
+
+    if list.fringeScaleIsInteger && truncated {
+        // Fast path of the rectangle without rounding.
+        if !hasRounding {
+            list.primReserve(6, 4)
+            list.primRect(min, max, col)
+            return
+        }
+
+        if (flags & DRAW_ROUND_MASK) == 0 { flags |= DRAW_ROUND_ALL }
+        rounding = limitRounding(rounding, width, height, flags)
+
+        local sRounding = (rounding * list.invFringeScale) as i32
+        if sRounding <= 0 {
+            list.primReserve(6, 4)
+            list.primRect(min, max, col)
+            return
+        }
+        // The baked corners are anti-aliased, so they are not used without anti-aliasing.
+        local texCorners = DRAW_AA_FILL | DRAW_USE_TEX_FOR_ROUND_CORNERS | DRAW_ALLOW_TEX_FOR_ROUND_CORNERS
+        if (flags & texCorners) == texCorners && sRounding <= TEX_CORNERS_ROUNDING_MAX {
+            // As the baking does; the clamped rounding leaves room for the extra pixel.
+            local cornerSize = sRounding + 1
+            // The baked corners must not overlap.
+            if cornerSize as f32 * 2.0 * list.fringeScale < minDim {
+                addRectFilledBaked(list, min, max, col, cornerSize as f32 * list.fringeScale,
+                    list.data.texUvCorners[(sRounding - 1) as usize], flags)
+                return
+            }
+        }
+    }
+
+    if !hasRounding {
+        local points: [Vec2; 4] = [min, Vec2 { x: max.x, y: min.y }, max, Vec2 { x: min.x, y: max.y }]
+        addConvexPolyFilled(list, points[0..], col, DRAW_JOIN_MITER)
+    } else {
+        pathRect(list, min, max, rounding, flags)
+        list.pathFillConvex(col, DRAW_JOIN_MITER)
+    }
+}
+
+/// AddRectFilledMultiColor. Without anti-aliasing for corners that are not on pixels.
+export fn addRectFilledMultiColor(list: *DrawList, min: Vec2, max: Vec2, upperLeft: u32, upperRight: u32,
+    bottomRight: u32, bottomLeft: u32) {
+    if ((upperLeft | upperRight | bottomRight | bottomLeft) & COL32_A_MASK) == 0 { return }
+    local uv = list.data.texUvWhitePixel
+    list.primReserve(6, 4)
+    local idx = list.vtxCurrentIdx
+    list.writeTri(idx, idx + 1, idx + 2)
+    list.writeTri(idx, idx + 2, idx + 3)
+    list.writeVtx(min.x, min.y, uv, upperLeft)
+    list.writeVtx(max.x, min.y, uv, upperRight)
+    list.writeVtx(max.x, max.y, uv, bottomRight)
+    list.writeVtx(min.x, max.y, uv, bottomLeft)
+}

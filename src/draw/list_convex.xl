@@ -1,0 +1,139 @@
+// ImDrawList::AddConvexPolyFilled. Filled shapes must be clockwise: the anti-aliasing fringe depends on it.
+
+from "std" import assert, Vec
+from "../core/types" import Vec2, COL32_A_MASK, minF, maxF, sqrtF, rsqrtPrecise
+from "list" import DrawList, DrawVert, DRAW_AA_FILL, DRAW_JOIN_MITER
+from "list_polyline" import POLYLINE_MITER_ANGLE_LIMIT, POLYLINE_MITER_LIMIT
+
+const POLYLINE_CONVEX_POLY_MAX_BEVELS: usize = 2
+
+export fn addConvexPolyFilled(list: *DrawList, points: []Vec2, col: u32, flags: u32) {
+    local count = points.len
+    if count < 3 || (col & COL32_A_MASK) == 0 { return }
+
+    local uv = list.data.texUvWhitePixel
+    flags |= list.flags
+    if (flags & DRAW_AA_FILL) == 0 {
+        list.primReserve((count - 2) * 3, count)
+        local base = list.vtxCurrentIdx
+        for i in 0..count { list.writeVtx(points[i].x, points[i].y, uv, col) }
+        for i in 2..count { list.writeTri(base, base + i as u32 - 1, base + i as u32) }
+        return
+    }
+
+    // Anti-aliased fill.
+    local halfAa = list.fringeScale * 0.5
+    local colTrans = col & ~COL32_A_MASK
+    local mitersOnly = (flags & DRAW_JOIN_MITER) != 0
+    local miterLimitSqr = POLYLINE_MITER_LIMIT * POLYLINE_MITER_LIMIT
+
+    local idxCount = ((count - 2) + count * 2 + POLYLINE_CONVEX_POLY_MAX_BEVELS) * 3
+    local vtxCount = count * 2 + POLYLINE_CONVEX_POLY_MAX_BEVELS
+    list.primReserve(idxCount, vtxCount)
+    local startVtx = list.vtxWrite
+    local startIdx = list.idxWrite
+
+    // Normals in the first `count` entries of the temporary buffer, squared segment lengths after them.
+    while list.data.tempBuffer.length() < count * 2 { list.data.tempBuffer.push(Vec2 {}) }
+    local normals: *Vec2 = list.data.tempBuffer.get(0)
+    local sqrLengths = &normals[count] as *void as *f32
+    local i0 = count - 1
+    for i1 in 0..count {
+        local p0 = points[i0]
+        local p1 = points[i1]
+        local dx = p1.x - p0.x
+        local dy = p1.y - p0.y
+        local d2 = dx * dx + dy * dy
+        if d2 > 0.0 {
+            local invLen = rsqrtPrecise(d2)
+            dx *= invLen
+            dy *= invLen
+        }
+        normals[i0] = Vec2 { x: dy, y: -dx }
+        sqrLengths[i0] = d2
+        i0 = i1
+    }
+
+    local vtxInnerIdx = list.vtxCurrentIdx
+    local innerVtx = list.vtxWrite
+    list.vtxWrite += count
+    list.vtxCurrentIdx += count as u32
+
+    // The last outer vertex, not known yet: patched below.
+    local prevOuterIdx: u32 = 0
+    local bevelCount: usize = 0
+    i0 = count - 1
+    for i1 in 0..count {
+        local p1 = points[i1]
+        local n0 = normals[i0]
+        local n1 = normals[i1]
+
+        // theta is the angle between two segments. https://www.angusj.com/clipper2/Docs/Trigonometry.htm
+        local cosTheta = n0.x * n1.x + n0.y * n1.y
+        local cosThetaClamped = maxF(POLYLINE_MITER_ANGLE_LIMIT, cosTheta)   // no division by 0
+        local miterScaleFactor = minF(1000.0, 1.0 / (1.0 + cosThetaClamped))
+        local offsetX: f32 = 0.0
+        local offsetY: f32 = 0.0
+        local bevel = false
+        if mitersOnly {
+            offsetX = (n0.x + n1.x) * miterScaleFactor * halfAa
+            offsetY = (n0.y + n1.y) * miterScaleFactor * halfAa
+        } else {
+            offsetX = (n0.x + n1.x) * miterScaleFactor
+            offsetY = (n0.y + n1.y) * miterScaleFactor
+            local distanceSqr = offsetX * offsetX + offsetY * offsetY
+            bevel = distanceSqr > miterLimitSqr
+            if bevel {
+                // Keep the inner bevel inside the polygon.
+                local refThicknessSqr = halfAa * halfAa
+                local limitSqr = maxF(sqrLengths[i0], sqrLengths[i1])
+                local refDistSqr = distanceSqr * refThicknessSqr
+                if refDistSqr > limitSqr {
+                    local scale = sqrtF(limitSqr / refDistSqr)
+                    offsetX *= scale
+                    offsetY *= scale
+                }
+            }
+            offsetX *= halfAa
+            offsetY *= halfAa
+        }
+
+        // Inner.
+        *list.vtxBuffer.get(innerVtx) = DrawVert { pos: Vec2 { x: p1.x - offsetX, y: p1.y - offsetY }, uv: uv, col: col }
+        innerVtx += 1
+
+        local prevInnerIdx = vtxInnerIdx + i0 as u32
+        local innerIdx = vtxInnerIdx + i1 as u32
+        local outerIdx = list.vtxCurrentIdx
+
+        // Outer.
+        if bevel && bevelCount < POLYLINE_CONVEX_POLY_MAX_BEVELS {
+            // A convex polygon has few bevel corners; they are counted in case the arithmetic disagrees.
+            bevelCount += 1
+            list.writeVtx(p1.x + n0.x * halfAa, p1.y + n0.y * halfAa, uv, colTrans)
+            list.writeVtx(p1.x + n1.x * halfAa, p1.y + n1.y * halfAa, uv, colTrans)
+            list.writeTri(prevOuterIdx, outerIdx, innerIdx)
+            list.writeTri(prevOuterIdx, innerIdx, prevInnerIdx)
+            list.writeTri(outerIdx, outerIdx + 1, innerIdx)   // fill the bevel
+            outerIdx += 1
+        } else {
+            list.writeVtx(p1.x + offsetX, p1.y + offsetY, uv, colTrans)
+            list.writeTri(prevOuterIdx, outerIdx, innerIdx)
+            list.writeTri(prevOuterIdx, innerIdx, prevInnerIdx)
+        }
+        prevOuterIdx = outerIdx
+        i0 = i1
+    }
+
+    // Close the first segment.
+    *list.idxBuffer.get(startIdx) = prevOuterIdx as u16
+    *list.idxBuffer.get(startIdx + 3) = prevOuterIdx as u16
+
+    // The fill.
+    for i in 2..count { list.writeTri(vtxInnerIdx, vtxInnerIdx + i as u32 - 1, vtxInnerIdx + i as u32) }
+
+    local idxUsed = list.idxWrite - startIdx
+    local vtxUsed = list.vtxWrite - startVtx
+    assert!(idxUsed <= idxCount && vtxUsed <= vtxCount)
+    if idxUsed < idxCount || vtxUsed < vtxCount { list.primUnreserve(idxCount - idxUsed, vtxCount - vtxUsed) }
+}

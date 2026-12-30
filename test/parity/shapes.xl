@@ -1,0 +1,891 @@
+// The scenes of shapes.cpp, drawn by this library. The output of both must be the same, byte for byte.
+// With the name of a scene as argument it prints everything of that scene, to find a difference.
+
+from "std" import println, String, Vec
+from "std/str" import eq, fromC
+from "../../src" import DrawList, DrawCmd, DrawVert, DrawListSharedData, DrawListSplitter, DrawData, FontAtlas,
+    TextureRef, Vec2, vec2, col32, userTexture, fontAtlasUpdateNewFrame, fontAtlasAddDrawListSharedData,
+    fontAtlasRemoveDrawListSharedData, shadeVertsLinearColorGradientKeepAlpha, shadeVertsLinearUv,
+    shadeVertsTransformPos, bezierCubicCalc, bezierQuadraticCalc, sinF, cosF, acosF, sqrtF, PI, FLT_MAX, COL32_WHITE,
+    DRAW_ROUND_TOP_LEFT, DRAW_ROUND_TOP_RIGHT, DRAW_ROUND_BOTTOM_LEFT, DRAW_ROUND_BOTTOM_RIGHT, DRAW_ROUND_NONE,
+    DRAW_ROUND_TOP, DRAW_ROUND_BOTTOM, DRAW_ROUND_LEFT, DRAW_ROUND_RIGHT, DRAW_CLOSED, DRAW_JOIN_MITER,
+    DRAW_CAP_SQUARE, DRAW_AA_FILL, DRAW_AA_LINES, DRAW_AA_LINE_ENDS, DRAW_STROKE_INSIDE, DRAW_STROKE_CENTER,
+    DRAW_STROKE_CENTER_BIASED, DRAW_STROKE_OUTSIDE, DRAW_STROKE_LEGACY, DRAW_USE_TEX_FOR_ROUND_CORNERS,
+    DRAW_ALLOW_TEX_FOR_ROUND_CORNERS, DRAW_USE_VTX_OFFSET
+
+fn bits(f: f32) -> u32 {
+    local copy = f
+    return *(&copy as *void as *u32)
+}
+
+/// Eight hex digits.
+fn hex(u: u32) -> String {
+    local out = String()
+    for i in 0..8 {
+        local digit = ((u >> (28 - 4 * i as u32)) & 15) as u8
+        out.push(digit < 10 ? b'0' + digit : b'a' + digit - 10)
+    }
+    return out
+}
+
+/// FNV-1a.
+struct Hash { h: u32 }
+
+impl Hash {
+    static fn start() -> Hash { return Hash { h: 2166136261 } }
+
+    fn bytes(self: *Hash, data: *void, n: usize) {
+        local p = data as *u8
+        for i in 0..n { self.h = __builtin_wrappingMul(self.h ^ p[i] as u32, 16777619 as u32) }
+    }
+
+    fn u32v(self: *Hash, v: u32) {
+        local copy = v
+        self.bytes(&copy as *void, 4)
+    }
+
+    fn f32v(self: *Hash, v: f32) { self.u32v(bits(v)) }
+}
+
+fn callback(list: *DrawList, cmd: *DrawCmd) { }
+
+fn red() -> u32 { return col32(230, 60, 40, 255) }
+fn green() -> u32 { return col32(40, 200, 90, 128) }
+fn blue() -> u32 { return col32(50, 100, 240, 255) }
+fn faint() -> u32 { return col32(9, 9, 9, 3) }
+fn none() -> u32 { return col32(9, 9, 9, 0) }
+
+const THICKNESS: [f32; 13] = [1.0, 0.5, 0.001, 0.006, 1.3, 2.0, 3.0, 4.0, 4.5, 7.25, 30.6, 31.0, 40.0]
+const ROUNDING: [f32; 13] = [0.0, 0.2, 0.5, 1.0, 2.0, 3.0, 4.5, 8.0, 15.0, 16.0, 17.0, 40.0, 1000.0]
+const RADIUS: [f32; 14] = [0.0, 0.001, 0.3, 0.7, 1.0, 2.0, 5.0, 12.5, 30.0, 62.9, 64.0, 100.0, 160.0, 300.0]
+
+fn lineFlags() -> [u32; 10] {
+    return [0, DRAW_CAP_SQUARE, DRAW_STROKE_INSIDE, DRAW_STROKE_CENTER, DRAW_STROKE_CENTER_BIASED,
+        DRAW_STROKE_OUTSIDE, DRAW_STROKE_LEGACY, DRAW_AA_LINE_ENDS, DRAW_JOIN_MITER,
+        DRAW_CAP_SQUARE | DRAW_AA_LINE_ENDS]
+}
+
+fn corners() -> [u32; 9] {
+    return [0, DRAW_ROUND_NONE, DRAW_ROUND_TOP_LEFT, DRAW_ROUND_TOP, DRAW_ROUND_BOTTOM, DRAW_ROUND_LEFT,
+        DRAW_ROUND_RIGHT, DRAW_ROUND_TOP_LEFT | DRAW_ROUND_BOTTOM_RIGHT,
+        DRAW_ROUND_TOP_RIGHT | DRAW_ROUND_BOTTOM_LEFT | DRAW_ROUND_BOTTOM_RIGHT]
+}
+
+fn sizes() -> [Vec2; 8] {
+    return [vec2(100.0, 60.0), vec2(33.5, 20.25), vec2(18.0, 18.0), vec2(5.0, 40.0), vec2(3.0, 2.0), vec2(0.5, 30.0),
+        vec2(30.0, 0.25), vec2(0.001, 5.0)]
+}
+
+fn zigzag() -> [Vec2; 6] {
+    return [vec2(10.0, 10.0), vec2(60.0, 12.0), vec2(14.0, 20.0), vec2(80.0, 90.0), vec2(81.0, 30.0),
+        vec2(200.5, 40.25)]
+}
+
+fn star() -> [Vec2; 8] {
+    return [vec2(100.0, 10.0), vec2(108.0, 90.0), vec2(190.0, 100.0), vec2(108.0, 110.0), vec2(100.0, 190.0),
+        vec2(92.0, 110.0), vec2(10.0, 100.0), vec2(92.0, 90.0)]
+}
+
+fn odd() -> [Vec2; 7] {
+    return [vec2(10.0, 10.0), vec2(10.0, 10.0), vec2(40.0, 10.0), vec2(70.0, 10.0), vec2(50.0, 10.0),
+        vec2(50.0, 10.001), vec2(50.0, 40.0)]
+}
+
+//-----------------------------------------------------------------------------
+
+fn lines(l: *DrawList) {
+    local ends: [Vec2; 5] = [vec2(90.0, 63.5), vec2(120.0, 20.0), vec2(20.0, 130.0), vec2(20.0, 20.0),
+        vec2(3.25, 1.75)]
+    local flags = lineFlags()
+    for f in 0..10 as usize {
+        for t in 0..13 as usize {
+            for e in 0..5 as usize {
+                l.addLine(vec2(20.0, 20.0), ends[e], (e & 1) != 0 ? green() : red(), THICKNESS[t], flags[f])
+            }
+        }
+    }
+    l.addLine(vec2(1.0, 1.0), vec2(9.0, 9.0), none(), 3.0)
+}
+
+fn linesHv(l: *DrawList) {
+    local coords: [f32; 4] = [10.0, 10.5, 33.0, 7.25]
+    local flags = lineFlags()
+    for f in 0..10 as usize {
+        for t in 0..13 as usize {
+            for i in 0..4 as usize {
+                l.addLineH(coords[i], coords[i] + 64.0, coords[(i + 1) & 3], red(), THICKNESS[t], flags[f])
+                l.addLineV(coords[i], coords[(i + 1) & 3], coords[(i + 1) & 3] + 48.0, green(), THICKNESS[t], flags[f])
+            }
+        }
+    }
+    l.addLineH(1.0, 9.0, 1.0, none(), 3.0)
+    l.addLineV(1.0, 1.0, 9.0, none(), 3.0)
+}
+
+fn polylines(l: *DrawList) {
+    local flags: [u32; 10] = [0, DRAW_CLOSED, DRAW_CLOSED | DRAW_JOIN_MITER, DRAW_JOIN_MITER, DRAW_CAP_SQUARE,
+        DRAW_CLOSED | DRAW_STROKE_INSIDE, DRAW_CLOSED | DRAW_STROKE_OUTSIDE, DRAW_STROKE_CENTER_BIASED,
+        DRAW_CLOSED | DRAW_STROKE_LEGACY, DRAW_AA_LINE_ENDS]
+    local thickness: [f32; 6] = [1.0, 0.4, 2.0, 5.5, 24.0, 36.0]
+    local zig = zigzag()
+    local st = star()
+    local od = odd()
+    for f in 0..10 as usize {
+        for i in 0..6 as usize {
+            local t = thickness[i]
+            l.addPolyline(zig[0..], red(), t, flags[f])
+            l.addPolyline(st[0..], green(), t, flags[f])
+            l.addPolyline(od[0..], blue(), t, flags[f])
+            l.addPolyline(st[0..3], red(), t, flags[f])
+            l.addPolyline(st[0..2], red(), t, flags[f])
+        }
+    }
+    l.addPolyline(st[0..1], red(), 1.0)
+    l.addPolyline(st[0..], none(), 1.0)
+}
+
+fn rectRounding(l: *DrawList) {
+    local all = sizes()
+    for i in 0..13 as usize {
+        local r = ROUNDING[i]
+        for k in 0..8 as usize {
+            local s = all[k]
+            l.addRect(vec2(10.0, 10.0), vec2(10.0 + s.x, 10.0 + s.y), red(), r, 1.0)
+            l.addRect(vec2(10.3, 10.6), vec2(10.3 + s.x, 10.6 + s.y), green(), r, 2.0)
+        }
+    }
+}
+
+fn rectThickness(l: *DrawList) {
+    local stroke: [u32; 5] = [0, DRAW_STROKE_CENTER, DRAW_STROKE_CENTER_BIASED, DRAW_STROKE_OUTSIDE,
+        DRAW_STROKE_LEGACY]
+    local rounding: [f32; 4] = [0.0, 2.0, 6.0, 12.0]
+    for f in 0..5 as usize {
+        for t in 0..13 as usize {
+            for r in 0..4 as usize {
+                l.addRect(vec2(20.0, 30.0), vec2(120.0, 90.0), red(), rounding[r], THICKNESS[t], stroke[f])
+                l.addRect(vec2(20.5, 30.25), vec2(52.0, 61.5), blue(), rounding[r], THICKNESS[t], stroke[f])
+            }
+        }
+    }
+    l.addRect(vec2(1.0, 1.0), vec2(9.0, 9.0), none())
+    l.addRect(vec2(9.0, 9.0), vec2(1.0, 1.0), red())
+}
+
+fn rectCorners(l: *DrawList) {
+    local thickness: [f32; 3] = [1.0, 3.0, 5.0]
+    local rounding: [f32; 3] = [2.0, 7.0, 16.0]
+    local all = corners()
+    for c in 0..9 as usize {
+        local f = all[c]
+        for i in 0..3 as usize {
+            local r = rounding[i]
+            for k in 0..3 as usize {
+                local t = thickness[k]
+                l.addRect(vec2(20.0, 30.0), vec2(120.0, 90.0), red(), r, t, f)
+                l.addRect(vec2(20.5, 30.25), vec2(52.0, 61.5), blue(), r, t, f)
+                l.addRect(vec2(20.0, 30.0), vec2(120.0, 90.0), green(), r, t, f | DRAW_STROKE_LEGACY)
+            }
+            l.addRectFilled(vec2(20.0, 30.0), vec2(120.0, 90.0), red(), r, f)
+            l.addRectFilled(vec2(20.5, 30.25), vec2(52.0, 61.5), blue(), r, f)
+        }
+    }
+}
+
+fn rectFilled(l: *DrawList) {
+    local all = sizes()
+    for i in 0..13 as usize {
+        local r = ROUNDING[i]
+        for k in 0..8 as usize {
+            local s = all[k]
+            l.addRectFilled(vec2(10.0, 10.0), vec2(10.0 + s.x, 10.0 + s.y), red(), r)
+            l.addRectFilled(vec2(10.3, 10.6), vec2(10.3 + s.x, 10.6 + s.y), green(), r)
+            l.addRectFilled(vec2(10.0, 10.0), vec2(10.0 + s.x, 10.0 + s.y), blue(), r, DRAW_STROKE_LEGACY)
+        }
+    }
+    l.addRectFilled(vec2(9.0, 9.0), vec2(1.0, 1.0), red())
+    l.addRectFilled(vec2(1.0, 1.0), vec2(9.0, 9.0), none(), 3.0)
+    l.addRectFilled(vec2(1.0, 1.0), vec2(9.0, 9.0), faint(), 3.0)
+    l.addRectFilledMultiColor(vec2(1.0, 1.0), vec2(90.0, 90.0), red(), green(), blue(), none())
+    l.addRectFilledMultiColor(vec2(1.0, 1.0), vec2(90.0, 90.0), none(), none(), none(), none())
+}
+
+fn triangles(l: *DrawList) {
+    local flags: [u32; 6] = [0, DRAW_STROKE_CENTER, DRAW_STROKE_CENTER_BIASED, DRAW_STROKE_OUTSIDE,
+        DRAW_STROKE_LEGACY, DRAW_JOIN_MITER]
+    local thickness: [f32; 4] = [1.0, 0.25, 4.0, 9.5]
+    for f in 0..6 as usize {
+        for t in 0..4 as usize {
+            l.addQuad(vec2(10.0, 10.0), vec2(90.5, 14.0), vec2(80.0, 77.0), vec2(3.0, 60.25), red(), thickness[t],
+                flags[f])
+            l.addTriangle(vec2(10.0, 10.0), vec2(300.0, 12.0), vec2(10.0, 15.0), green(), thickness[t], flags[f])
+        }
+    }
+    l.addQuadFilled(vec2(10.0, 10.0), vec2(90.5, 14.0), vec2(80.0, 77.0), vec2(3.0, 60.25), blue())
+    l.addTriangleFilled(vec2(10.0, 10.0), vec2(300.0, 12.0), vec2(10.0, 15.0), green())
+    l.addTriangleFilled(vec2(5.0, 5.0), vec2(5.0, 5.0), vec2(5.0, 5.0), red())
+    l.addQuad(vec2(1.0, 1.0), vec2(2.0, 1.0), vec2(2.0, 2.0), vec2(1.0, 2.0), none())
+    l.addTriangle(vec2(1.0, 1.0), vec2(2.0, 1.0), vec2(2.0, 2.0), none())
+    l.addQuadFilled(vec2(1.0, 1.0), vec2(2.0, 1.0), vec2(2.0, 2.0), vec2(1.0, 2.0), none())
+}
+
+fn circles(l: *DrawList) {
+    local segments: [i32; 6] = [0, 1, 7, 12, 64, 600]
+    local thickness: [f32; 2] = [1.0, 3.5]
+    for r in 0..14 as usize {
+        for n in 0..6 as usize {
+            for t in 0..2 as usize {
+                l.addCircle(vec2(320.5, 200.25), RADIUS[r], red(), segments[n], thickness[t])
+            }
+        }
+    }
+}
+
+fn circleStrokes(l: *DrawList) {
+    local flags: [u32; 5] = [0, DRAW_STROKE_CENTER, DRAW_STROKE_CENTER_BIASED, DRAW_STROKE_OUTSIDE,
+        DRAW_STROKE_LEGACY]
+    local radius: [f32; 5] = [0.4, 3.0, 9.0, 45.0, 200.0]
+    for f in 0..5 as usize {
+        for r in 0..5 as usize {
+            for t in 0..13 as usize {
+                l.addCircle(vec2(100.0, 100.0), radius[r], green(), 0, THICKNESS[t], flags[f])
+            }
+        }
+    }
+    l.addCircle(vec2(1.0, 1.0), 9.0, none())
+}
+
+fn circlesFilled(l: *DrawList) {
+    local segments: [i32; 6] = [0, 1, 7, 12, 64, 600]
+    for r in 0..14 as usize {
+        for n in 0..6 as usize {
+            l.addCircleFilled(vec2(320.5, 200.25), RADIUS[r], blue(), segments[n])
+        }
+    }
+    l.addCircleFilled(vec2(1.0, 1.0), 9.0, none())
+}
+
+fn ngons(l: *DrawList) {
+    local flags: [u32; 5] = [0, DRAW_STROKE_CENTER, DRAW_STROKE_CENTER_BIASED, DRAW_STROKE_OUTSIDE,
+        DRAW_STROKE_LEGACY]
+    local segments: [i32; 5] = [2, 3, 5, 8, 23]
+    local radius: [f32; 5] = [0.0, 0.3, 2.0, 17.5, 90.0]
+    local thickness: [f32; 3] = [1.0, 3.0, 12.0]
+    for n in 0..5 as usize {
+        for r in 0..5 as usize {
+            for f in 0..5 as usize {
+                for t in 0..3 as usize {
+                    l.addNgon(vec2(100.25, 100.0), radius[r], red(), segments[n], thickness[t], flags[f])
+                }
+            }
+            l.addNgonFilled(vec2(100.25, 100.0), radius[r], green(), segments[n])
+        }
+    }
+}
+
+fn ellipses(l: *DrawList) {
+    local radius: [Vec2; 6] = [vec2(40.0, 20.0), vec2(3.0, 90.0), vec2(0.2, 30.0), vec2(30.0, 0.3),
+        vec2(0.001, 0.5), vec2(150.0, 150.0)]
+    local rot: [f32; 4] = [0.0, 0.3, -2.2, 7.0]
+    local segments: [i32; 5] = [0, 1, 2, 9, 40]
+    for i in 0..6 as usize {
+        local r = radius[i]
+        for k in 0..4 as usize {
+            local a = rot[k]
+            for j in 0..5 as usize {
+                local n = segments[j]
+                l.addEllipse(vec2(200.5, 150.0), r, red(), a, n, 1.0)
+                l.addEllipse(vec2(200.5, 150.0), r, green(), a, n, 5.0, DRAW_STROKE_CENTER)
+                l.addEllipse(vec2(200.5, 150.0), r, green(), a, n, 2.0, DRAW_STROKE_LEGACY)
+                l.addEllipseFilled(vec2(200.5, 150.0), r, blue(), a, n)
+            }
+        }
+    }
+}
+
+fn beziers(l: *DrawList) {
+    local segments: [i32; 4] = [0, 1, 5, 24]
+    local thickness: [f32; 2] = [1.0, 6.0]
+    for j in 0..4 as usize {
+        local n = segments[j]
+        for m in 0..2 as usize {
+            local t = thickness[m]
+            for i in 0..4 {
+                local k = i as f32 * 37.3
+                l.addBezierCubic(vec2(10.0, 10.0), vec2(200.0 - k, 15.0), vec2(k, 190.0), vec2(180.0, 180.5 + k), red(),
+                    t, n)
+                l.addBezierQuadratic(vec2(10.0, 10.0), vec2(200.0 - k, 15.0 + k), vec2(180.0, 180.5), green(), t, n)
+            }
+            l.addBezierCubic(vec2(5.0, 5.0), vec2(5.0, 5.0), vec2(5.0, 5.0), vec2(5.0, 5.0), blue(), t, n)
+            l.addBezierCubic(vec2(0.0, 0.0), vec2(4000.0, -3000.0), vec2(-4000.0, 3000.0), vec2(10.0, 10.0), blue(), t,
+                n, DRAW_CLOSED)
+        }
+    }
+    l.addBezierCubic(vec2(1.0, 1.0), vec2(2.0, 1.0), vec2(2.0, 2.0), vec2(1.0, 2.0), none(), 1.0)
+    l.addBezierQuadratic(vec2(1.0, 1.0), vec2(2.0, 1.0), vec2(2.0, 2.0), none(), 1.0)
+}
+
+/// The points of the path themselves, as vertices, so that their bits are compared.
+fn emitPath(l: *DrawList) {
+    local n = l.path.length()
+    if n == 0 { return }
+    l.primReserve(0, n)
+    for i in 0..n { l.primWriteVtx(*l.path.get(i), vec2(0.0, 0.0), red()) }
+}
+
+fn arcs(l: *DrawList) {
+    local angles: [f32; 11] = [0.0, 0.1, 1.0, PI * 0.5, PI, 4.0, PI * 2.0, 9.0, -1.3, -PI, -7.5]
+    local radius: [f32; 6] = [0.1, 1.0, 6.0, 25.0, 90.0, 500.0]
+    local segments: [i32; 2] = [0, 9]
+    for r in 0..6 as usize {
+        for a0 in 0..11 as usize {
+            for a1 in 0..11 as usize {
+                for n in 0..2 as usize {
+                    l.pathArcTo(vec2(300.25, 200.5), radius[r], angles[a0], angles[a1], segments[n])
+                    emitPath(l)
+                    l.pathClear()
+                }
+            }
+        }
+    }
+}
+
+fn arcsFast(l: *DrawList) {
+    local radius: [f32; 6] = [0.1, 1.0, 6.0, 25.0, 90.0, 500.0]
+    local samples: [i32; 12] = [-97, -48, -13, -1, 0, 1, 5, 12, 47, 48, 61, 100]
+    local steps: [i32; 5] = [0, 1, 5, 7, 30]
+    for i in 0..6 as usize {
+        local r = radius[i]
+        local a0: i32 = -3
+        while a0 <= 15 {
+            local a1: i32 = -2
+            while a1 <= 14 {
+                l.pathArcToFast(vec2(50.0, 50.0), r, a0, a1)
+                emitPath(l)
+                l.pathClear()
+                a1 += 3
+            }
+            a0 += 2
+        }
+        for j in 0..12 as usize {
+            for k in 0..12 as usize {
+                for s in 0..5 as usize {
+                    l.pathArcToFastEx(vec2(50.5, 50.0), r, samples[j], samples[k], steps[s])
+                    emitPath(l)
+                    l.pathClear()
+                }
+            }
+        }
+    }
+    for i in 0..6 as usize {
+        local r = radius[i]
+        for k in 0..6 as usize {
+            local rot = radius[k]
+            l.pathEllipticalArcTo(vec2(10.0, 20.0), vec2(r, r * 0.5), rot, -1.0, 2.5)
+            l.pathEllipticalArcTo(vec2(10.0, 20.0), vec2(r, r * 0.5), rot, 2.5, -1.0, 6)
+            emitPath(l)
+            l.pathClear()
+        }
+    }
+}
+
+fn paths(l: *DrawList) {
+    local all = corners()
+    for i in 0..13 as usize {
+        local r = ROUNDING[i]
+        for c in 0..9 as usize {
+            local f = all[c]
+            l.pathRect(vec2(10.0, 10.0), vec2(80.0, 50.0), r, f)
+            emitPath(l)
+            l.pathStroke(green(), 2.0, DRAW_CLOSED)
+            l.pathRect(vec2(80.0, 50.0), vec2(10.0, 10.0), r, f)
+            l.pathFillConvex(red())
+        }
+    }
+    for i in 0..4 as i32 {
+        l.pathLineTo(vec2(10.0, 10.0))
+        l.pathLineToMergeDuplicate(vec2(10.0, 10.0))
+        l.pathLineToMergeDuplicate(vec2(60.0, 10.0))
+        l.pathLineToMergeDuplicate(vec2(60.0, 10.0))
+        l.pathLineTo(vec2(60.0, 10.0))
+        l.pathArcTo(vec2(60.0, 40.0), 30.0, -PI * 0.5, PI * 0.5)
+        l.pathBezierCubicCurveTo(vec2(40.0, 90.0), vec2(20.0, 40.0), vec2(10.0, 70.0), i * 3)
+        l.pathBezierQuadraticCurveTo(vec2(-10.0, 40.0), vec2(0.0, 20.0), i * 2)
+        emitPath(l)
+        if i == 0 {
+            l.pathStroke(red())
+        } else if i == 1 {
+            l.pathFillConvex(blue())
+        } else if i == 2 {
+            l.pathFillConcave(green())
+        } else {
+            l.pathStroke(blue(), 8.0, DRAW_CLOSED | DRAW_JOIN_MITER)
+        }
+    }
+}
+
+fn convex(l: *DrawList) {
+    local sharp: [Vec2; 3] = [vec2(0.0, 0.0), vec2(300.0, 1.0), vec2(0.0, 2.0)]
+    local needle: [Vec2; 5] = [vec2(10.0, 10.0), vec2(10.001, 10.0), vec2(400.0, 12.0), vec2(400.0, 12.5),
+        vec2(10.0, 12.0)]
+    local dup: [Vec2; 5] = [vec2(10.0, 10.0), vec2(10.0, 10.0), vec2(90.0, 10.0), vec2(90.0, 90.0), vec2(90.0, 90.0)]
+    local fan: [Vec2; 6] = [vec2(0.0, 50.0), vec2(100.0, 0.0), vec2(101.0, 0.0), vec2(200.0, 50.0), vec2(101.0, 51.0),
+        vec2(100.0, 51.0)]
+    local flags: [u32; 2] = [0, DRAW_JOIN_MITER]
+    local st = star()
+    for i in 0..2 as usize {
+        local f = flags[i]
+        l.addConvexPolyFilled(sharp[0..], red(), f)
+        l.addConvexPolyFilled(needle[0..], green(), f)
+        l.addConvexPolyFilled(dup[0..], blue(), f)
+        l.addConvexPolyFilled(fan[0..], red(), f)
+        l.addConvexPolyFilled(st[0..], green(), f)
+        l.addConvexPolyFilled(st[0..2], green(), f)
+        l.addConvexPolyFilled(st[0..], none(), f)
+    }
+}
+
+fn concave(l: *DrawList) {
+    local ell: [Vec2; 6] = [vec2(0.0, 0.0), vec2(40.0, 0.0), vec2(40.0, 100.0), vec2(120.0, 100.0), vec2(120.0, 140.0),
+        vec2(0.0, 140.0)]
+    local comb: [Vec2; 12] = [vec2(0.0, 0.0), vec2(100.0, 0.0), vec2(100.0, 80.0), vec2(80.0, 80.0), vec2(80.0, 20.0),
+        vec2(60.0, 20.0), vec2(60.0, 80.0), vec2(40.0, 80.0), vec2(40.0, 20.0), vec2(20.0, 20.0), vec2(20.0, 80.0),
+        vec2(0.0, 80.0)]
+    local bow: [Vec2; 4] = [vec2(0.0, 0.0), vec2(50.0, 50.0), vec2(50.0, 0.0), vec2(0.0, 50.0)]
+    local straight: [Vec2; 5] = [vec2(0.0, 0.0), vec2(10.0, 0.0), vec2(20.0, 0.0), vec2(30.0, 0.0), vec2(40.0, 0.0)]
+    local reversed: [Vec2; 12] = [vec2(0.0, 0.0); 12]
+    for i in 0..12 as usize { reversed[i] = comb[11 - i] }
+    local spiky: [Vec2; 40] = [vec2(0.0, 0.0); 40]
+    for i in 0..40 as usize {
+        local a = i as f32 * PI * 2.0 / 40.0
+        local r: f32 = (i & 1) != 0 ? 30.0 : 100.0 + (i % 7) as f32
+        spiky[i] = vec2(200.0 + cosF(a) * r, 200.0 + sinF(a) * r)
+    }
+    local st = star()
+    local od = odd()
+    l.addConcavePolyFilled(ell[0..], red())
+    l.addConcavePolyFilled(comb[0..], green())
+    l.addConcavePolyFilled(reversed[0..], green())
+    l.addConcavePolyFilled(bow[0..], blue())
+    l.addConcavePolyFilled(straight[0..], blue())
+    l.addConcavePolyFilled(spiky[0..], red())
+    l.addConcavePolyFilled(st[0..], green())
+    l.addConcavePolyFilled(st[0..3], green())
+    l.addConcavePolyFilled(od[0..], green())
+    l.addConcavePolyFilled(st[0..2], green())
+    l.addConcavePolyFilled(st[0..], none())
+}
+
+fn images(l: *DrawList) {
+    local a = userTexture(7)
+    local b = userTexture(9)
+    l.addImage(a, vec2(1.0, 2.0), vec2(30.0, 40.0))
+    l.addImage(b, vec2(1.0, 2.0), vec2(30.0, 40.0), vec2(0.25, 0.5), vec2(0.75, 1.0), green())
+    l.addImage(b, vec2(1.0, 2.0), vec2(30.0, 40.0), vec2(0.0, 0.0), vec2(1.0, 1.0), none())
+    l.addImageQuad(a, vec2(1.0, 1.0), vec2(20.0, 3.0), vec2(25.0, 30.0), vec2(0.0, 22.0))
+    l.addImageQuad(b, vec2(1.0, 1.0), vec2(20.0, 3.0), vec2(25.0, 30.0), vec2(0.0, 22.0), vec2(0.1, 0.2),
+        vec2(0.9, 0.1), vec2(1.0, 1.0), vec2(0.0, 0.5), blue())
+    l.addImageQuad(b, vec2(1.0, 1.0), vec2(20.0, 3.0), vec2(25.0, 30.0), vec2(0.0, 22.0), vec2(0.0, 0.0),
+        vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), none())
+    local all = corners()
+    for i in 0..13 as usize {
+        local r = ROUNDING[i]
+        for c in 0..9 as usize {
+            local f = all[c]
+            l.addImageRounded(a, vec2(10.0, 10.0), vec2(90.0, 70.0), vec2(0.0, 0.0), vec2(1.0, 1.0), COL32_WHITE, r, f)
+            l.addImageRounded(b, vec2(10.5, 10.0), vec2(40.0, 70.25), vec2(0.8, 0.9), vec2(0.2, 0.1), green(), r, f)
+        }
+    }
+    l.addImageRounded(a, vec2(10.0, 10.0), vec2(10.0, 10.0), vec2(0.0, 0.0), vec2(1.0, 1.0), red(), 5.0)
+    l.addImageRounded(a, vec2(10.0, 10.0), vec2(90.0, 70.0), vec2(0.0, 0.0), vec2(1.0, 1.0), none(), 5.0)
+}
+
+fn shading(l: *DrawList) {
+    local start = l.vtxBuffer.length()
+    l.addRectFilled(vec2(10.0, 10.0), vec2(110.0, 60.0), green(), 12.0)
+    local end = l.vtxBuffer.length()
+    shadeVertsLinearColorGradientKeepAlpha(l, start, end, vec2(10.0, 10.0), vec2(110.0, 37.5), red(), blue())
+
+    start = l.vtxBuffer.length()
+    l.addCircleFilled(vec2(100.0, 100.0), 40.0, red())
+    end = l.vtxBuffer.length()
+    shadeVertsLinearColorGradientKeepAlpha(l, start, end, vec2(90.0, 100.0), vec2(110.0, 100.0),
+        col32(250, 3, 200, 0), col32(1, 240, 7, 255))
+    shadeVertsLinearUv(l, start, end, vec2(70.0, 70.0), vec2(130.0, 130.0), vec2(0.1, 0.9), vec2(0.7, 0.3), true)
+
+    start = l.vtxBuffer.length()
+    l.addCircleFilled(vec2(200.0, 100.0), 40.0, red())
+    end = l.vtxBuffer.length()
+    shadeVertsLinearUv(l, start, end, vec2(190.0, 90.0), vec2(210.0, 90.0), vec2(0.1, 0.9), vec2(0.7, 0.3), false)
+    shadeVertsTransformPos(l, start, end, vec2(200.0, 100.0), cosF(0.7), sinF(0.7), vec2(60.5, 40.0))
+}
+
+fn splitter(l: *DrawList) {
+    l.channelsSplit(3)
+    l.channelsSetCurrent(2)
+    l.addRectFilled(vec2(1.0, 1.0), vec2(9.0, 9.0), red())
+    l.channelsSetCurrent(1)
+    l.pushClipRect(vec2(2.0, 2.0), vec2(50.0, 50.0), false)
+    l.addRectFilled(vec2(3.0, 3.0), vec2(30.0, 30.0), green())
+    l.popClipRect()
+    l.channelsSetCurrent(0)
+    l.addRectFilled(vec2(4.0, 4.0), vec2(20.0, 20.0), blue())
+    l.channelsSetCurrent(0)
+    l.channelsSetCurrent(2)
+    l.pushTexture(userTexture(7))
+    l.addRectFilled(vec2(1.0, 1.0), vec2(9.0, 9.0), red())
+    l.popTexture()
+    l.channelsSetCurrent(1)
+    l.addCallback(callback)
+    l.addRectFilled(vec2(1.0, 1.0), vec2(9.0, 9.0), red())
+    l.channelsMerge()
+
+    // Headers that match are joined; empty channels vanish.
+    l.channelsSplit(5)
+    local i: i32 = 4
+    while i >= 0 {
+        l.channelsSetCurrent(i)
+        l.addRectFilled(vec2(i as f32, 1.0), vec2(9.0, 9.0), red())
+        i -= 2
+    }
+    l.channelsMerge()
+    l.channelsSplit(2)
+    l.channelsMerge()
+    l.channelsSplit(1)
+    l.addRectFilled(vec2(2.0, 1.0), vec2(9.0, 9.0), red())
+    l.channelsMerge()
+
+    // A splitter of one's own, with the one of the list inside it.
+    local s = DrawListSplitter()
+    s.split(l, 4)
+    s.setCurrentChannel(l, 3)
+    l.channelsSplit(2)
+    l.channelsSetCurrent(1)
+    l.addTriangleFilled(vec2(1.0, 1.0), vec2(9.0, 1.0), vec2(1.0, 9.0), blue())
+    l.channelsSetCurrent(0)
+    l.addTriangleFilled(vec2(2.0, 2.0), vec2(9.0, 2.0), vec2(2.0, 9.0), green())
+    l.channelsMerge()
+    l.pushClipRect(vec2(0.0, 0.0), vec2(11.0, 11.0), true)
+    s.setCurrentChannel(l, 1)
+    l.addCircleFilled(vec2(30.0, 30.0), 8.0, red())
+    l.popClipRect()
+    s.setCurrentChannel(l, 2)
+    l.addCallback(callback)
+    s.merge(l)
+    s.merge(l)
+
+    // Again, with the buffers of before and fewer channels; the last command is a callback.
+    s.split(l, 2)
+    s.setCurrentChannel(l, 1)
+    l.addRectFilled(vec2(6.0, 1.0), vec2(9.0, 9.0), red())
+    l.addCallback(callback)
+    s.merge(l)
+    s.clearFreeMemory()
+    s.split(l, 3)
+    s.setCurrentChannel(l, 2)
+    l.addRectFilled(vec2(7.0, 1.0), vec2(9.0, 9.0), red())
+    s.merge(l)
+}
+
+fn commands(l: *DrawList) {
+    local payload: [i32; 3] = [1, 2, 3]
+    l.addRectFilled(vec2(1.0, 1.0), vec2(9.0, 9.0), red())
+    l.addDrawCmd()
+    l.tryMergeDrawCmds()
+    l.addDrawCmd()
+    l.addRectFilled(vec2(2.0, 1.0), vec2(9.0, 9.0), red())
+    l.tryMergeDrawCmds()
+    l.addCallback(callback, &payload[0] as *void, 12)
+    l.addCallback(callback, &payload[0] as *void, 4)
+    l.tryMergeDrawCmds()
+
+    // -0 and 0 differ in the bytes, which are what is compared.
+    local zero: f32 = 0.0
+    local negativeZero = zero * -1.0
+    l.pushClipRect(vec2(0.0, 0.0), vec2(100.0, 100.0))
+    l.addRectFilled(vec2(3.0, 1.0), vec2(9.0, 9.0), red())
+    l.pushClipRect(vec2(negativeZero, 0.0), vec2(100.0, 100.0))
+    l.addRectFilled(vec2(4.0, 1.0), vec2(9.0, 9.0), red())
+    l.popClipRect()
+    l.popClipRect()
+    l.pushClipRect(vec2(50.0, 50.0), vec2(10.0, 10.0), true)
+    l.addRectFilled(vec2(4.0, 1.0), vec2(9.0, 9.0), red())
+    l.popClipRect()
+    l.pushClipRectFullScreen()
+    local lo = l.getClipRectMin()
+    local hi = l.getClipRectMax()
+    l.addRectFilled(lo, vec2(hi.x - 8000.0, hi.y - 8000.0), red())
+    l.popClipRect()
+
+    l.pushDrawFlag(DRAW_AA_FILL | DRAW_AA_LINES, false)
+    l.addCircleFilled(vec2(30.0, 30.0), 9.0, red())
+    l.pushDrawFlag(DRAW_AA_LINES | DRAW_AA_LINE_ENDS, true)
+    l.addLine(vec2(1.0, 1.0), vec2(40.0, 9.0), red(), 5.0)
+    l.pushDrawFlag(DRAW_STROKE_LEGACY, true)
+    l.addLine(vec2(1.0, 1.0), vec2(40.0, 9.0), red(), 5.0)
+    l.popDrawFlag()
+    l.popDrawFlag()
+    l.popDrawFlag()
+    l.addCircleFilled(vec2(30.0, 30.0), 9.0, red())
+
+    l.primReserve(9, 7)
+    l.primWriteVtx(vec2(1.0, 1.0), vec2(0.0, 0.0), red())
+    l.primWriteVtx(vec2(2.0, 1.0), vec2(1.0, 0.0), red())
+    l.primWriteVtx(vec2(2.0, 2.0), vec2(1.0, 1.0), red())
+    l.primWriteIdx((l.vtxCurrentIdx - 3) as u16)
+    l.primWriteIdx((l.vtxCurrentIdx - 2) as u16)
+    l.primWriteIdx((l.vtxCurrentIdx - 1) as u16)
+    l.primVtx(vec2(3.0, 3.0), vec2(0.0, 1.0), green())
+    l.primVtx(vec2(4.0, 3.0), vec2(0.0, 1.0), green())
+    l.primVtx(vec2(4.0, 4.0), vec2(0.0, 1.0), green())
+    l.primUnreserve(3, 1)
+    l.primReserve(6, 4)
+    l.primRect(vec2(1.0, 1.0), vec2(5.0, 5.0), blue())
+    l.primReserve(6, 4)
+    l.primRectUv(vec2(1.0, 1.0), vec2(5.0, 5.0), vec2(0.1, 0.2), vec2(0.3, 0.4), blue())
+    l.primReserve(6, 4)
+    l.primQuadUv(vec2(1.0, 1.0), vec2(5.0, 1.0), vec2(6.0, 5.0), vec2(2.0, 5.0), vec2(0.1, 0.2), vec2(0.3, 0.2),
+        vec2(0.3, 0.4), vec2(0.1, 0.4), blue())
+}
+
+/// More than 64K vertices, with channels around the change of the vertex offset.
+fn largeMesh(l: *DrawList) {
+    l.flags |= DRAW_USE_VTX_OFFSET
+    l.channelsSplit(2)
+    for i in 0..700 as i32 {
+        l.channelsSetCurrent(i % 37 == 0 ? 1 : 0)
+        l.addCircleFilled(vec2(100.0 + i as f32, 100.0), 40.0, red())
+        l.addRect(vec2(1.0, 1.0), vec2(60.0, 40.0), green(), 5.0, 2.0)
+    }
+    l.channelsMerge()
+    for i in 0..1400 as i32 { l.addCircle(vec2(100.0 + i as f32, 100.0), 20.0, blue()) }
+}
+
+//-----------------------------------------------------------------------------
+
+struct Scene {
+    name: str
+    draw: fn(*DrawList)
+}
+
+fn texIdentity(c: *DrawCmd) -> u32 {
+    if c.texRef.texData != nil { return 1000000 + c.texRef.texData.uniqueId as u32 }
+    return c.texRef.texId as u32
+}
+
+fn dump(name: str, flagsN: i32, densityN: i32, list: *DrawList, full: bool) {
+    local cmds = Hash.start()
+    local vtx = Hash.start()
+    local idx = Hash.start()
+    for i in 0..list.cmdBuffer.length() {
+        local c = list.cmdBuffer.get(i)
+        cmds.f32v(c.clipRect.x)
+        cmds.f32v(c.clipRect.y)
+        cmds.f32v(c.clipRect.z)
+        cmds.f32v(c.clipRect.w)
+        cmds.u32v(c.vtxOffset)
+        cmds.u32v(c.idxOffset)
+        cmds.u32v(c.elemCount)
+        cmds.u32v(texIdentity(c))
+        cmds.u32v(c.userCallback != nil ? 1 : 0)
+        cmds.u32v(c.userCallbackDataSize as u32)
+    }
+    if list.vtxBuffer.length() > 0 {
+        vtx.bytes(list.vtxBuffer.get(0) as *void, list.vtxBuffer.length() * sizeOf(DrawVert))
+    }
+    if list.idxBuffer.length() > 0 { idx.bytes(list.idxBuffer.get(0) as *void, list.idxBuffer.length() * 2) }
+    println("{} {} {}: cmds {} {} vtx {} {} idx {} {}", name, flagsN, densityN, list.cmdBuffer.length(), hex(cmds.h),
+        list.vtxBuffer.length(), hex(vtx.h), list.idxBuffer.length(), hex(idx.h))
+    if !full { return }
+    for i in 0..list.cmdBuffer.length() {
+        local c = list.cmdBuffer.get(i)
+        println("cmd {} {} {} {} {} {} {} {} {}", hex(bits(c.clipRect.x)), hex(bits(c.clipRect.y)),
+            hex(bits(c.clipRect.z)), hex(bits(c.clipRect.w)), c.vtxOffset, c.idxOffset, c.elemCount,
+            c.userCallback != nil ? 1 : 0, c.userCallbackDataSize)
+    }
+    for i in 0..list.vtxBuffer.length() {
+        local v = list.vtxBuffer.get(i)
+        println("vtx {} {} {} {} {}", hex(bits(v.pos.x)), hex(bits(v.pos.y)), hex(bits(v.uv.x)), hex(bits(v.uv.y)),
+            hex(v.col))
+    }
+    for i in 0..list.idxBuffer.length() { println("idx {}", *list.idxBuffer.get(i)) }
+}
+
+/// The tables of the shared data, the counts of circle segments and the math functions everything rests on.
+fn tables(shared: *DrawListSharedData, list: *DrawList) {
+    local arc = Hash.start()
+    for i in 0..48 as usize {
+        arc.f32v(shared.arcFastVtx[i].x)
+        arc.f32v(shared.arcFastVtx[i].y)
+    }
+    println("arcFastVtx {}", hex(arc.h))
+    local errors: [f32; 6] = [0.30, 0.05, 0.001, 1.0, 7.5, 100.0]
+    local densities: [f32; 3] = [1.0, 2.0, 1.5]
+    for e in 0..6 as usize {
+        shared.setCircleTessellationMaxError(errors[e])
+        local counts = Hash.start()
+        counts.bytes(&shared.circleSegmentCounts[0] as *void, 64)
+        local line = String("circle ")
+        line.append(hex(bits(errors[e])).asStr())
+        line.append(" cutoff ")
+        line.append(hex(bits(shared.arcFastRadiusCutoff)).asStr())
+        line.append(" counts ")
+        line.append(hex(counts.h).asStr())
+        for d in 0..3 as usize {
+            list.setPixelDensity(densities[d])
+            local h = Hash.start()
+            local i: i32 = -8
+            while i < 4000 {
+                h.u32v(list.calcCircleAutoSegmentCount(i as f32 * 0.173) as u32)
+                i += 1
+            }
+            h.u32v(list.calcCircleAutoSegmentCount(1000000000.0) as u32)
+            line.append(" ")
+            line.append(hex(h.h).asStr())
+        }
+        println("{}", line)
+    }
+    shared.setCircleTessellationMaxError(0.30)
+
+    local c = Hash.start()
+    local s = Hash.start()
+    local a = Hash.start()
+    local q = Hash.start()
+    local i: i32 = -100000
+    while i <= 100000 {
+        local x = i as f32 * 0.000713
+        c.f32v(cosF(x))
+        s.f32v(sinF(x))
+        a.f32v(acosF(i as f32 / 100000.0))
+        q.f32v(sqrtF((i + 100000) as f32 * 0.37))
+        i += 1
+    }
+    local zero: f32 = 0.0
+    local negativeZero = zero * -1.0
+    s.f32v(sinF(negativeZero))
+    q.f32v(sqrtF(zero))
+    q.f32v(sqrtF(negativeZero))
+    q.f32v(sqrtF(FLT_MAX))
+    q.f32v(sqrtF(1.0e-42))
+    q.f32v(sqrtF(1.0 / zero))
+    println("math cos {} sin {} acos {} sqrt {}", hex(c.h), hex(s.h), hex(a.h), hex(q.h))
+
+    local p1 = vec2(10.0, 10.0)
+    local p2 = vec2(70.5, -20.0)
+    local p3 = vec2(33.0, 99.0)
+    local p4 = vec2(100.0, 40.25)
+    local b = Hash.start()
+    for k in 0..=100 {
+        local u = bezierCubicCalc(p1, p2, p3, p4, k as f32 * 0.01)
+        local v = bezierQuadraticCalc(p1, p2, p3, k as f32 * 0.01)
+        b.f32v(u.x)
+        b.f32v(u.y)
+        b.f32v(v.x)
+        b.f32v(v.y)
+    }
+    println("bezier {}", hex(b.h))
+}
+
+/// ImDrawData: adding lists, scaling and de-indexing.
+fn drawData(shared: *DrawListSharedData, atlas: *FontAtlas) {
+    local a = new DrawList(shared)
+    defer delete a
+    local b = new DrawList(shared)
+    defer delete b
+    local c = new DrawList(shared)
+    defer delete c
+    local lists: [*DrawList; 3] = [a, b, c]
+    for i in 0..3 as usize {
+        local l = lists[i]
+        l.setPixelDensity(1.0)
+        l.resetForNewFrame()
+        l.pushTexture(atlas.texRef)
+        l.pushClipRect(vec2(1.0, 2.0), vec2(300.0, 200.0))
+    }
+    a.addRectFilled(vec2(10.0, 10.0), vec2(90.0, 70.0), red(), 8.0)
+    a.addCallback(callback)
+    b.addCircle(vec2(50.0, 50.0), 20.0, green())
+
+    local data = new DrawData()
+    defer delete data
+    data.addDrawList(a)
+    data.addDrawList(c)
+    data.addDrawList(b)
+    println("data {} {} {}", data.cmdLists.length(), data.totalVtxCount, data.totalIdxCount)
+    data.scaleClipRects(vec2(2.0, 1.5))
+    dump("scaled", 0, 0, a, false)
+    data.deIndexAllBuffers()
+    println("data {} {} {}", data.cmdLists.length(), data.totalVtxCount, data.totalIdxCount)
+    dump("deindexed", 0, 0, a, false)
+    dump("deindexed", 0, 1, b, false)
+    local clone = b.cloneOutput()
+    dump("clone", 0, 0, clone, false)
+    delete clone
+    data.clear()
+    println("data {} {} {}", data.cmdLists.length(), data.totalVtxCount, data.totalIdxCount)
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local shared = new DrawListSharedData()
+    defer delete shared
+    local atlas = new FontAtlas()
+    defer delete atlas
+    shared.curveTessellationMaxError = 1.12
+    shared.setCircleTessellationMaxError(0.30)
+    fontAtlasAddDrawListSharedData(atlas, shared)
+    defer fontAtlasRemoveDrawListSharedData(atlas, shared)
+    shared.fontAtlas = atlas
+    atlas.addFontDefaultBitmap()
+    fontAtlasUpdateNewFrame(atlas, 1, true)
+
+    local list = new DrawList(shared)
+    defer delete list
+    local base = DRAW_AA_FILL | DRAW_AA_LINES
+    local tex = DRAW_USE_TEX_FOR_ROUND_CORNERS | DRAW_ALLOW_TEX_FOR_ROUND_CORNERS
+    local flags: [u32; 6] = [base, 0, base | DRAW_AA_LINE_ENDS, base | tex, base | DRAW_STROKE_LEGACY,
+        DRAW_AA_FILL | tex]
+    local densities: [f32; 3] = [1.0, 2.0, 1.5]
+    local scenes: [Scene; 24] = [
+        Scene { name: "lines", draw: lines }, Scene { name: "linesHV", draw: linesHv },
+        Scene { name: "polylines", draw: polylines }, Scene { name: "rectRounding", draw: rectRounding },
+        Scene { name: "rectThickness", draw: rectThickness }, Scene { name: "rectCorners", draw: rectCorners },
+        Scene { name: "rectFilled", draw: rectFilled }, Scene { name: "triangles", draw: triangles },
+        Scene { name: "circles", draw: circles }, Scene { name: "circleStrokes", draw: circleStrokes },
+        Scene { name: "circlesFilled", draw: circlesFilled }, Scene { name: "ngons", draw: ngons },
+        Scene { name: "ellipses", draw: ellipses }, Scene { name: "beziers", draw: beziers },
+        Scene { name: "arcs", draw: arcs }, Scene { name: "arcsFast", draw: arcsFast },
+        Scene { name: "paths", draw: paths }, Scene { name: "convex", draw: convex },
+        Scene { name: "concave", draw: concave }, Scene { name: "images", draw: images },
+        Scene { name: "shading", draw: shading }, Scene { name: "splitter", draw: splitter },
+        Scene { name: "commands", draw: commands }, Scene { name: "largeMesh", draw: largeMesh }]
+
+    tables(shared, list)
+    for s in 0..24 as usize {
+        local scene = scenes[s]
+        local full = argc > 1 && eq(fromC(argv[1]), scene.name)
+        for f in 0..6 as usize {
+            for d in 0..3 as usize {
+                shared.initialDrawFlags = flags[f]
+                list.setPixelDensity(densities[d])
+                list.resetForNewFrame()
+                list.pushTexture(atlas.texRef)
+                list.pushClipRect(vec2(0.0, 0.0), vec2(1280.0, 800.0))
+                local draw = scene.draw
+                draw(list)
+                list.popUnusedDrawCmd()
+                dump(scene.name, f as i32, d as i32, list, full)
+            }
+        }
+    }
+
+    // A new frame merges the channels that were left split.
+    list.resetForNewFrame()
+    list.channelsSplit(3)
+    list.channelsSetCurrent(2)
+    list.resetForNewFrame()
+    dump("unmerged", 0, 0, list, false)
+
+    shared.initialDrawFlags = base
+    drawData(shared, atlas)
+    return 0
+}

@@ -1,0 +1,153 @@
+// ImDrawListSplitter: channels that are filled out of order and merged into one draw list. The buffers of the current
+// channel are those of the list; the slot of the current channel holds an empty pair.
+
+from "std" import assert, Vec
+from "list" import DrawList, DrawCmd
+from "list_internal" import sameRectBits
+from "texture" import sameTexture
+
+/// ImDrawChannel.
+export struct DrawChannel {
+    cmdBuffer: Vec<DrawCmd>
+    idxBuffer: Vec<u16>
+}
+
+/// Exchanges two vectors without copying their elements.
+fn swapVecs<T>(a: *Vec<T>, b: *Vec<T>) {
+    local t = __builtin_read(a)
+    __builtin_write(a, __builtin_read(b))
+    __builtin_write(b, t)
+}
+
+/// ImDrawCmd_HeaderCompare: the clip rectangle, the texture and the vertex offset.
+fn sameHeader(a: *DrawCmd, b: *DrawCmd) -> bool {
+    return sameRectBits(&a.clipRect, &b.clipRect) && sameTexture(a.texRef, b.texRef) && a.vtxOffset == b.vtxOffset
+}
+
+/// ImDrawCmd_HeaderCopy of the header of the list.
+fn copyHeader(cmd: *DrawCmd, list: *DrawList) {
+    cmd.clipRect = list.cmdHeader.clipRect
+    cmd.texRef = list.cmdHeader.texRef
+    cmd.vtxOffset = list.cmdHeader.vtxOffset
+}
+
+/// `split`, then `setCurrentChannel` and drawing, then `merge`. Splits of one splitter do not nest; use one for each
+/// level.
+export class DrawListSplitter {
+    current: i32
+    /// Active channels.
+    count: i32
+    /// Never shrunk, so that the buffers are used again.
+    channels: Vec<DrawChannel>
+
+    fn init(self) {
+        self.current = 0
+        self.count = 0
+    }
+
+    /// Back to one channel, keeping the buffers.
+    fn clear(self) {
+        self.current = 0
+        self.count = 1
+    }
+
+    fn clearFreeMemory(self) {
+        self.current = 0
+        self.count = 1
+        self.channels.clear()
+    }
+
+    fn split(self, list: *DrawList, channelsCount: i32) {
+        assert!(self.current == 0 && self.count <= 1,
+            "Nested channel splitting is not supported. Please use separate instances of DrawListSplitter.")
+        assert!(channelsCount >= 1)
+        while self.channels.length() < channelsCount as usize { self.channels.push(DrawChannel {}) }
+        self.count = channelsCount
+
+        // Channel 0 takes the buffers of the list at the first switch.
+        for i in 0..channelsCount as usize {
+            local ch = self.channels.get(i)
+            ch.cmdBuffer.clear()
+            ch.idxBuffer.clear()
+        }
+    }
+
+    fn merge(self, list: *DrawList) {
+        if self.count <= 1 { return }
+
+        self.setCurrentChannel(list, 0)
+        list.popUnusedDrawCmd()
+
+        // The final sizes, and the right `idxOffset` of each command.
+        local lastCmd: *DrawCmd = list.cmdBuffer.length() > 0 ? list.cmdBuffer.last() : nil
+        local idxOffset: u32 = 0
+        if lastCmd != nil { idxOffset = lastCmd.idxOffset + lastCmd.elemCount }
+        for i in 1..self.count as usize {
+            local ch = self.channels.get(i)
+            if ch.cmdBuffer.length() > 0 && ch.cmdBuffer.last().elemCount == 0 && ch.cmdBuffer.last().userCallback == nil {
+                ch.cmdBuffer.pop()
+            }
+
+            if ch.cmdBuffer.length() > 0 && lastCmd != nil {
+                // The order of the indices is not compared, as the offsets are rebuilt.
+                local nextCmd = ch.cmdBuffer.get(0)
+                if sameHeader(lastCmd, nextCmd) && lastCmd.userCallback == nil && nextCmd.userCallback == nil {
+                    lastCmd.elemCount += nextCmd.elemCount
+                    idxOffset += nextCmd.elemCount
+                    ch.cmdBuffer.remove(0)
+                }
+            }
+            if ch.cmdBuffer.length() > 0 { lastCmd = ch.cmdBuffer.last() }
+            for n in 0..ch.cmdBuffer.length() {
+                local cmd = ch.cmdBuffer.get(n)
+                cmd.idxOffset = idxOffset
+                idxOffset += cmd.elemCount
+            }
+        }
+
+        // Commands and indices in order; the vertices are already in place.
+        for i in 1..self.count as usize {
+            local ch = self.channels.get(i)
+            for n in 0..ch.cmdBuffer.length() { list.cmdBuffer.push(*ch.cmdBuffer.get(n)) }
+            for n in 0..ch.idxBuffer.length() { list.idxBuffer.push(*ch.idxBuffer.get(n)) }
+        }
+        list.idxWrite = list.idxBuffer.length()
+
+        // A command without callback always ends the buffer.
+        if list.cmdBuffer.length() == 0 || list.cmdBuffer.last().userCallback != nil { list.addDrawCmd() }
+
+        local curr = list.cmdBuffer.last()
+        if curr.elemCount == 0 {
+            copyHeader(curr, list)
+        } else if !list.headerMatches(curr) {
+            list.addDrawCmd()
+        }
+
+        self.count = 1
+    }
+
+    fn setCurrentChannel(self, list: *DrawList, idx: i32) {
+        assert!(idx >= 0 && idx < self.count)
+        if self.current == idx { return }
+
+        local old = self.channels.get(self.current as usize)
+        swapVecs(&old.cmdBuffer, &list.cmdBuffer)
+        swapVecs(&old.idxBuffer, &list.idxBuffer)
+        self.current = idx
+        local target = self.channels.get(idx as usize)
+        swapVecs(&list.cmdBuffer, &target.cmdBuffer)
+        swapVecs(&list.idxBuffer, &target.idxBuffer)
+        list.idxWrite = list.idxBuffer.length()
+
+        if list.cmdBuffer.length() == 0 {
+            list.addDrawCmd()
+            return
+        }
+        local curr = list.cmdBuffer.last()
+        if curr.elemCount == 0 {
+            copyHeader(curr, list)
+        } else if !list.headerMatches(curr) {
+            list.addDrawCmd()
+        }
+    }
+}

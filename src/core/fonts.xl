@@ -5,7 +5,9 @@
 
 from "std" import assert, Vec
 from "platform_io" import PlatformIO
-from "../draw/list" import DrawList, DrawListSharedData
+from "../draw/list" import DrawList, DrawListSharedData, DRAW_AA_LINES, DRAW_USE_TEX_FOR_ROUND_CORNERS,
+    DRAW_ALLOW_TEX_FOR_ROUND_CORNERS
+from "../draw/font_config" import FONT_ATLAS_NO_BAKED_LINES, FONT_ATLAS_NO_BAKED_ROUND_CORNERS
 from "../draw/texture" import TextureData
 from "../draw/font" import Font, roundedFontSize
 from "../draw/font_atlas" import FontAtlas
@@ -16,6 +18,9 @@ from "../draw/font_atlas_pack" import fontAtlasUpdateNewFrame
 
 /// The size of a font for which no size was given anywhere.
 const FONT_DEFAULT_SIZE_BASE: f32 = 20.0
+/// The defaults of `ImGuiStyle`, which does not exist yet.
+const STYLE_CURVE_TESSELLATION_MAX_ERROR: f32 = 1.12
+const STYLE_CIRCLE_TESSELLATION_MAX_ERROR: f32 = 0.30
 
 /// ImFontStackData.
 export struct FontStackData {
@@ -50,6 +55,13 @@ export class FontContext {
         self.atlas = atlas
         self.sharedData = sharedData
         self.currentPixelDensity = 1.0
+        // What NewFrame gives the draw lists from the style.
+        sharedData.curveTessellationMaxError = STYLE_CURVE_TESSELLATION_MAX_ERROR
+        sharedData.setCircleTessellationMaxError(STYLE_CIRCLE_TESSELLATION_MAX_ERROR)
+        if (atlas.flags & FONT_ATLAS_NO_BAKED_LINES) != 0 { sharedData.initialDrawFlags &= ~DRAW_AA_LINES }
+        if (atlas.flags & FONT_ATLAS_NO_BAKED_ROUND_CORNERS) == 0 {
+            sharedData.initialDrawFlags |= DRAW_USE_TEX_FOR_ROUND_CORNERS | DRAW_ALLOW_TEX_FOR_ROUND_CORNERS
+        }
         atlas.refCount += 1
         fontAtlasAddDrawListSharedData(atlas, sharedData)
         self.updateTextureRefCounts()

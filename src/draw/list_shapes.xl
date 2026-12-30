@@ -1,0 +1,295 @@
+// The other shapes of ImDrawList: quads, triangles, circles, ngons, ellipses, Bezier curves and images.
+
+from "std" import assert, Vec
+from "../core/types" import Vec2, COL32_A_MASK, FLT_MAX, PI, minF, maxF, clampI
+from "texture" import TextureRef, sameTexture
+from "list" import DrawList, ARC_FAST_SAMPLE_MAX, CIRCLE_AUTO_SEGMENT_MAX, DRAW_CLOSED, DRAW_JOIN_MITER,
+    DRAW_STROKE_INSIDE, DRAW_STROKE_CENTER, DRAW_STROKE_CENTER_BIASED, DRAW_STROKE_OUTSIDE, DRAW_STROKE_LEGACY,
+    DRAW_STROKE_MASK, DRAW_ROUND_ALL, DRAW_ROUND_NONE, DRAW_ROUND_MASK
+from "list_internal" import strokePosition, alphaMultiply
+from "list_polyline" import addPolyline, calculateCenterBiasedOffset
+from "list_convex" import addConvexPolyFilled
+from "list_path" import pathArcTo, pathArcToFastEx, pathEllipticalArcTo, pathBezierCubicCurveTo,
+    pathBezierQuadraticCurveTo, pathRect
+from "shade" import shadeVertsLinearUv
+
+export fn addQuad(list: *DrawList, p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, col: u32, thickness: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    // The default of a polyline differs.
+    local strokePos = strokePosition(flags, DRAW_STROKE_INSIDE)
+    flags = (flags & ~DRAW_STROKE_MASK) | strokePos
+
+    local points: [Vec2; 4] = [p1, p2, p3, p4]
+    addPolyline(list, points[0..], col, thickness, flags | DRAW_CLOSED, FLT_MAX)
+}
+
+export fn addQuadFilled(list: *DrawList, p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, col: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    local points: [Vec2; 4] = [p1, p2, p3, p4]
+    addConvexPolyFilled(list, points[0..], col, 0)
+}
+
+export fn addTriangle(list: *DrawList, p1: Vec2, p2: Vec2, p3: Vec2, col: u32, thickness: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    local strokePos = strokePosition(flags, DRAW_STROKE_INSIDE)
+    flags = (flags & ~DRAW_STROKE_MASK) | strokePos
+
+    local points: [Vec2; 3] = [p1, p2, p3]
+    addPolyline(list, points[0..], col, thickness, flags | DRAW_CLOSED, FLT_MAX)
+}
+
+export fn addTriangleFilled(list: *DrawList, p1: Vec2, p2: Vec2, p3: Vec2, col: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    local points: [Vec2; 3] = [p1, p2, p3]
+    addConvexPolyFilled(list, points[0..], col, 0)
+}
+
+/// ApproxApothem: cos(pi / n), the distance from the center of a polygon of radius 1 to its edges.
+fn approxApothem(numSegments: i32) -> f32 {
+    local u = 1.0 / numSegments as f32
+    return ((4.058712 * u * u) - 4.934802) * u * u + 1.0
+}
+
+/// The outer radius of a stroke of a circle or polygon.
+fn outerRadius(list: *DrawList, radius: f32, thickness: f32, strokePos: u32) -> f32 {
+    if strokePos == DRAW_STROKE_CENTER { return radius + thickness * 0.5 }
+    if strokePos == DRAW_STROKE_CENTER_BIASED { return radius + calculateCenterBiasedOffset(list, thickness) }
+    if strokePos == DRAW_STROKE_OUTSIDE { return radius + thickness }
+    return radius
+}
+
+export fn addCircle(list: *DrawList, center: Vec2, radius: f32, col: u32, numSegments: i32, thickness: f32,
+    flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    flags |= list.flags
+    local strokePos = strokePosition(flags, DRAW_STROKE_INSIDE)
+    if strokePos == DRAW_STROKE_LEGACY {
+        radius -= 0.5
+        strokePos = DRAW_STROKE_CENTER
+    }
+    radius = maxF(0.01, radius)
+
+    local outer = outerRadius(list, radius, thickness, strokePos)
+    if outer <= thickness {
+        // The circle has collapsed into a filled circle.
+        addCircleFilled(list, center, outer, col, numSegments)
+        return
+    }
+
+    if numSegments <= 0 && outer <= list.data.arcFastRadiusCutoff {
+        // The count follows the outer radius, as a rounded rectangle does.
+        local aStep = ARC_FAST_SAMPLE_MAX / list.calcCircleAutoSegmentCount(outer)
+        pathArcToFastEx(list, center, radius, 0, ARC_FAST_SAMPLE_MAX, aStep)
+        list.path.pop()
+    } else {
+        // Clamped, to avoid drawing insanely tessellated shapes.
+        if numSegments <= 0 { numSegments = list.calcCircleAutoSegmentCount(outer) }
+        numSegments = clampI(numSegments, 3, CIRCLE_AUTO_SEGMENT_MAX)
+
+        // A closed shape has one point less than segments.
+        local aMax = (PI * 2.0) * (numSegments as f32 - 1.0) / numSegments as f32
+        pathArcTo(list, center, radius, 0.0, aMax, numSegments - 1)
+    }
+
+    if list.path.length() >= 3 {
+        // The distance to the edges limits the inner side of the stroke.
+        local edgeDist = radius * approxApothem(list.path.length() as i32)
+        addPolyline(list, list.path.asSlice(), col, thickness, DRAW_CLOSED | DRAW_JOIN_MITER | strokePos, edgeDist)
+    }
+    list.path.clear()
+}
+
+export fn addCircleFilled(list: *DrawList, center: Vec2, radius: f32, col: u32, numSegments: i32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    // The smallest radius whose anti-aliased edge does not overlap itself.
+    local minRadius = list.fringeScale * 1.41421356 * 0.5
+    if radius < minRadius {
+        if radius < (1.0 / 255.0) * minRadius { return }
+        col = alphaMultiply(col, radius / minRadius)
+        radius = minRadius
+    }
+
+    if numSegments <= 0 && radius <= list.data.arcFastRadiusCutoff {
+        pathArcToFastEx(list, center, radius, 0, ARC_FAST_SAMPLE_MAX, 0)
+        list.path.pop()
+    } else {
+        if numSegments <= 0 { numSegments = list.calcCircleAutoSegmentCount(radius) }
+        numSegments = clampI(numSegments, 3, CIRCLE_AUTO_SEGMENT_MAX)
+
+        local aMax = (PI * 2.0) * (numSegments as f32 - 1.0) / numSegments as f32
+        pathArcTo(list, center, radius, 0.0, aMax, numSegments - 1)
+    }
+
+    list.pathFillConvex(col, DRAW_JOIN_MITER)
+}
+
+export fn addNgon(list: *DrawList, center: Vec2, radius: f32, col: u32, numSegments: i32, thickness: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 || numSegments <= 2 { return }
+
+    flags |= list.flags
+    local strokePos = strokePosition(flags, DRAW_STROKE_INSIDE)
+    if strokePos == DRAW_STROKE_LEGACY {
+        radius -= 0.5
+        strokePos = DRAW_STROKE_CENTER
+    }
+    radius = maxF(0.01, radius)
+
+    local unitApothem = approxApothem(numSegments)
+    local edgeDist = radius * unitApothem
+
+    // An overestimate first, before the details.
+    if radius < thickness * 2.0 {
+        local outer = outerRadius(list, radius, thickness, strokePos)
+        if outer * unitApothem <= thickness {
+            // The polygon has collapsed into a filled polygon.
+            addNgonFilled(list, center, outer, col, numSegments)
+            return
+        }
+    }
+
+    local aMax = (PI * 2.0) * (numSegments as f32 - 1.0) / numSegments as f32
+    pathArcTo(list, center, radius, 0.0, aMax, numSegments - 1)
+    addPolyline(list, list.path.asSlice(), col, thickness, DRAW_CLOSED | DRAW_JOIN_MITER | strokePos, edgeDist)
+    list.path.clear()
+}
+
+export fn addNgonFilled(list: *DrawList, center: Vec2, radius: f32, col: u32, numSegments: i32) {
+    if (col & COL32_A_MASK) == 0 || numSegments <= 2 { return }
+
+    local diameter = radius * 2.0
+    if diameter < list.fringeScale {
+        if diameter < (1.0 / 255.0) * list.fringeScale { return }
+        col = alphaMultiply(col, diameter * list.invFringeScale)
+        radius = list.fringeScale * 0.5
+    }
+
+    local aMax = (PI * 2.0) * (numSegments as f32 - 1.0) / numSegments as f32
+    pathArcTo(list, center, radius, 0.0, aMax, numSegments - 1)
+    list.pathFillConvex(col, DRAW_JOIN_MITER)
+}
+
+export fn addEllipse(list: *DrawList, center: Vec2, radius: Vec2, col: u32, rot: f32, numSegments: i32,
+    thickness: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    local strokePos = strokePosition(flags, DRAW_STROKE_INSIDE)
+    if strokePos == DRAW_STROKE_LEGACY { strokePos = DRAW_STROKE_CENTER }
+
+    local rad = Vec2 { x: maxF(0.01, radius.x), y: maxF(0.01, radius.y) }
+
+    if numSegments <= 0 {
+        numSegments = list.calcCircleAutoSegmentCount(maxF(rad.x, rad.y))   // a bit pessimistic
+    }
+
+    local aMax = PI * 2.0 * (numSegments as f32 - 1.0) / numSegments as f32
+    pathEllipticalArcTo(list, center, rad, rot, 0.0, aMax, numSegments - 1)
+
+    // The inner side of the stroke must not grow too far.
+    local maxInnerOffset = minF(rad.x, rad.y)
+    addPolyline(list, list.path.asSlice(), col, thickness, DRAW_CLOSED | DRAW_JOIN_MITER | strokePos, maxInnerOffset)
+    list.path.clear()
+}
+
+export fn addEllipseFilled(list: *DrawList, center: Vec2, radius: Vec2, col: u32, rot: f32, numSegments: i32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    local rad = radius
+    local diameterX = rad.x * 2.0
+    local diameterY = rad.y * 2.0
+    local minDim = minF(diameterX, diameterY)
+
+    // Smaller than a pixel in one dimension.
+    if minDim < list.fringeScale {
+        if minDim < (1.0 / 255.0) * list.fringeScale { return }
+        if diameterX < list.fringeScale {
+            col = alphaMultiply(col, diameterX * list.invFringeScale)
+            rad.x = list.fringeScale * 0.5
+        }
+        if diameterY < list.fringeScale {
+            col = alphaMultiply(col, diameterY * list.invFringeScale)
+            rad.y = list.fringeScale * 0.5
+        }
+    }
+
+    if numSegments <= 0 {
+        numSegments = list.calcCircleAutoSegmentCount(maxF(radius.x, radius.y))   // a bit pessimistic
+    }
+
+    // `radius`, not `rad`, as in the original.
+    local aMax = PI * 2.0 * (numSegments as f32 - 1.0) / numSegments as f32
+    pathEllipticalArcTo(list, center, radius, rot, 0.0, aMax, numSegments - 1)
+    list.pathFillConvex(col)
+}
+
+export fn addBezierCubic(list: *DrawList, p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, col: u32, thickness: f32,
+    numSegments: i32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    list.pathLineTo(p1)
+    pathBezierCubicCurveTo(list, p2, p3, p4, numSegments)
+    list.pathStroke(col, thickness, flags)
+}
+
+export fn addBezierQuadratic(list: *DrawList, p1: Vec2, p2: Vec2, p3: Vec2, col: u32, thickness: f32,
+    numSegments: i32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    list.pathLineTo(p1)
+    pathBezierQuadraticCurveTo(list, p2, p3, numSegments)
+    list.pathStroke(col, thickness, flags)
+}
+
+export fn addImage(list: *DrawList, texRef: TextureRef, min: Vec2, max: Vec2, uvMin: Vec2, uvMax: Vec2, col: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    local push = !sameTexture(texRef, list.cmdHeader.texRef)
+    if push { list.pushTexture(texRef) }
+
+    list.primReserve(6, 4)
+    list.primRectUv(min, max, uvMin, uvMax, col)
+
+    if push { list.popTexture() }
+}
+
+export fn addImageQuad(list: *DrawList, texRef: TextureRef, p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, uv1: Vec2,
+    uv2: Vec2, uv3: Vec2, uv4: Vec2, col: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    local push = !sameTexture(texRef, list.cmdHeader.texRef)
+    if push { list.pushTexture(texRef) }
+
+    list.primReserve(6, 4)
+    list.primQuadUv(p1, p2, p3, p4, uv1, uv2, uv3, uv4, col)
+
+    if push { list.popTexture() }
+}
+
+export fn addImageRounded(list: *DrawList, texRef: TextureRef, min: Vec2, max: Vec2, uvMin: Vec2, uvMax: Vec2,
+    col: u32, rounding: f32, flags: u32) {
+    if (col & COL32_A_MASK) == 0 { return }
+
+    assert!((flags & 0x0F) == 0, "Misuse of legacy hardcoded ImDrawCornerFlags values!")
+    if (flags & DRAW_ROUND_MASK) == 0 { flags |= DRAW_ROUND_ALL }
+
+    if rounding < 0.5 || (flags & DRAW_ROUND_MASK) == DRAW_ROUND_NONE {
+        addImage(list, texRef, min, max, uvMin, uvMax, col)
+        return
+    }
+
+    local push = !sameTexture(texRef, list.cmdHeader.texRef)
+    if push { list.pushTexture(texRef) }
+
+    local vertStartIdx = list.vtxBuffer.length()
+    pathRect(list, min, max, rounding, flags)
+    list.pathFillConvex(col, DRAW_JOIN_MITER)
+    local vertEndIdx = list.vtxBuffer.length()
+    shadeVertsLinearUv(list, vertStartIdx, vertEndIdx, min, max, uvMin, uvMax, true)
+
+    if push { list.popTexture() }
+}

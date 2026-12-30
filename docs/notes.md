@@ -14,9 +14,14 @@ Seen with compiler v1.0.0-rc.32 and stdlib v2.3.4.
 - `std/collections/sort` has `sortUnstableSlice<T>(slice, cmp)`; `cmp` takes two `*T` and returns `i32`.
 - `#if debug` can stand inside a function body.
 - `xl test` runs inline tests only of modules reached from `index.xl`; for others use `xl test --test <file>`.
-- `std/math` `sqrt` in `f64`, narrowed to `f32`, matched `sqrtf` in the stb_truetype parity test.
+- `std/math` `cos`, `sin` and `acos` in `f64`, narrowed, do not round like `cosf`, `sinf` and `acosf` of macOS
+  (`sqrt` matched `sqrtf`). `src/core/types.xl` declares those of the C library on macOS. A program for Linux has no C
+  library without `--crt dynamic`.
 - Modules may import each other in a cycle.
-- The methods of a class stand in the class; another module cannot add them with `impl`.
+- The methods of a class stand in the class; another module cannot add them with `impl`. `DrawList` keeps them short
+  and calls functions of other modules, imported as a namespace (`import * as rects from "list_rect"`).
+- A line cannot start with a binary operator (E0002): break after the operator.
+- A struct constant cannot be a default parameter value (E0707); use an overload.
 - `from` is a reserved word.
 - A default parameter value cannot be a negative literal (E0769); use a named constant.
 - There is no `\u` escape in strings.
@@ -36,7 +41,9 @@ Seen with compiler v1.0.0-rc.32 and stdlib v2.3.4.
 ## Testing
 
 - `test/parity/run.sh` builds the C++ side from `imgui/` with `-ffp-contract=off -DIMGUI_DISABLE_SSE`, writes
-  `draw.golden` and compares. CI has no `imgui/` clone and compares with the committed golden file.
+  the `.golden` files and compares. CI has no `imgui/` clone and compares with the committed golden files.
+- The golden files come from a Mac. `shapes.golden` has a line for each scene, set of flags and pixel density: counts
+  and hashes. With the name of a scene as argument, `shapes.cpp` and `shapes.xl` print all of it.
 - `test/parity/text.xl` and `truetype.xl` read `test/parity/fonts/`, so they run from the root of the project.
 - `MTL_DEBUG_LAYER=1` turns the Metal API validation on.
 - `test/metal/renderer.xl` draws offscreen and checks pixels; run it after any change of the renderer.

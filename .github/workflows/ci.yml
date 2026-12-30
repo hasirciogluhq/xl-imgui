@@ -20,6 +20,7 @@ jobs:
         xl test --test src/stb/truetype.xl
         # The same output as Dear ImGui; test/parity/run.sh makes the .golden files from the C++ library.
         xl run test/parity/draw.xl | diff test/parity/draw.golden -
+        xl run test/parity/shapes.xl | diff test/parity/shapes.golden -
         xl run test/parity/rectpack.xl | diff test/parity/rectpack.golden -
         xl run test/parity/truetype.xl | diff test/parity/truetype.golden -
         xl run test/parity/text.xl | diff test/parity/text.golden -
