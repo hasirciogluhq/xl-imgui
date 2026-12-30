@@ -1,0 +1,52 @@
+// The platform backend on xl-window, the part imgui_impl_osx and imgui_impl_win32 have in the original: it gives the
+// display size, the time and the mouse to ImGuiIO.
+//
+// Not ported yet: the keyboard, text input, cursor shapes, the clipboard and gamepads. They need the core that reads them.
+
+from "github.com/hasirciogluhq/xl-window" import Window, WindowEvent, MouseButton, ElementState, MouseScrollDelta
+from "../../core/io" import IO, NO_MOUSE
+
+/// Call it for every event of the window.
+export fn processEvent(io: *IO, window: *Window, ev: *WindowEvent) {
+    local scale = window.scaleFactor()
+    switch *ev {
+        case WindowEvent.CursorMoved(_, p) { io.addMousePosEvent((p.x / scale) as f32, (p.y / scale) as f32) }
+        case WindowEvent.CursorLeft(_) { io.addMousePosEvent(NO_MOUSE, NO_MOUSE) }
+        case WindowEvent.MouseInput(_, state, button) {
+            io.addMouseButtonEvent(buttonIndex(button), state == ElementState.Pressed)
+        }
+        case WindowEvent.MouseWheel(_, delta, _) {
+            switch delta {
+                case MouseScrollDelta.LineDelta(x, y) { io.addMouseWheelEvent(x, y) }
+                case MouseScrollDelta.PixelDelta(p) {
+                    // imgui_impl_osx scales the points of a touchpad by 0.01.
+                    io.addMouseWheelEvent((p.x / scale * 0.01) as f32, (p.y / scale * 0.01) as f32)
+                }
+            }
+        }
+        case WindowEvent.Focused(focused) { io.addFocusEvent(focused) }
+        default { }
+    }
+}
+
+/// Call it at the start of every frame. `deltaSeconds` is the time since the last one.
+export fn newFrame(io: *IO, window: *Window, deltaSeconds: f32) {
+    local scale = window.scaleFactor()
+    local size = window.innerSize()
+    io.displaySize.x = (size.width as f64 / scale) as f32
+    io.displaySize.y = (size.height as f64 / scale) as f32
+    io.displayFramebufferScale.x = scale as f32
+    io.displayFramebufferScale.y = scale as f32
+    io.deltaTime = deltaSeconds > 0.0 ? deltaSeconds : 0.00001
+}
+
+fn buttonIndex(button: MouseButton) -> i32 {
+    switch button {
+        case MouseButton.Left { return 0 }
+        case MouseButton.Right { return 1 }
+        case MouseButton.Middle { return 2 }
+        case MouseButton.Back { return 3 }
+        case MouseButton.Forward { return 4 }
+        case MouseButton.Other(_) { return -1 }
+    }
+}

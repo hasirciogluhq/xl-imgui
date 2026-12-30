@@ -1,0 +1,33 @@
+# Notes
+
+## xlang
+
+Seen with compiler v1.0.0-rc.32 and stdlib v2.3.4.
+
+- There is no `union` (E0002).
+- A constant struct needs its type: `const X: T = T { ... }`.
+- C interop: `declare fn`, `@library("name")`, `@repr(c)`, `export(c)`, `fn(c)(...)`.
+- `std/time` has no monotonic clock; on macOS use `clock_gettime_nsec_np(8)`.
+- No SIMD vector types were found in the stdlib.
+
+## xl-window
+
+- It does not draw. A renderer attaches to the view of `rawWindowHandle()`; see `createSurface` in
+  `examples/shapes.xl`.
+- **Decided by the owner:** xl-window is only for the window and its events. Use its public API only, never its
+  `platform/` modules. Graphics backends call the system API directly; there is no separate Metal or objc package.
+- The Objective-C runtime and Metal declarations are in `src/backends/metal/api.xl`. Every prototype of
+  `objc_msgSend` needs its own declaration.
+- Events still arrive after `exiting` deleted the window; check the pointer before using it.
+- `XL_WINDOW_HEADLESS=1` runs without showing a window. It has no Wayland backend.
+
+## Testing
+
+- `test/parity/run.sh` builds the C++ side from `imgui/` with `-ffp-contract=off -DIMGUI_DISABLE_SSE`, writes
+  `draw.golden` and compares. CI has no `imgui/` clone and compares with the committed golden file.
+- `MTL_DEBUG_LAYER=1` turns the Metal API validation on.
+- `examples/shapes.xl --frames N` exits after N frames.
+
+## Source sizes
+
+Dear ImGui is about 52k lines of core plus stb; `imgui_demo.cpp` alone is 11.6k.

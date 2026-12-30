@@ -1,1 +1,7 @@
-// The import root of xl-imgui: what users import.
+// The import root of xl-imgui: what users import. A backend is imported by its own path, so that a program links only
+// the system libraries it uses.
+
+export * from "core/types"
+export * from "core/io"
+export * from "draw/list"
+export * from "draw/data"

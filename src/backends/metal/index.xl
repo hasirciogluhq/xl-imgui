@@ -1,0 +1,294 @@
+// The Metal renderer, from backends/imgui_impl_metal.mm: the same shader, blend state, projection, scissor and draw
+// calls.
+//
+// Not ported yet: ImTextureData (every command samples one white texel), draw callbacks, and the pipeline cache for
+// several framebuffer formats (the format is given once). The original takes a buffer back in a completion handler;
+// here a buffer is taken back when its command buffer has the status `completed`.
+
+#if os != "macos"
+#error "the Metal backend is for macOS"
+#endif
+
+from "std" import println, String, Vec, Option, Result
+from "std/mem" import memcpy
+from "../../core/types" import Vec2
+from "../../draw/list" import DrawVert, DrawList
+from "../../draw/data" import DrawData
+from "api" import MTLViewport, MTLScissorRect, MTLRegion, cls, send, sel, send1, nsString, stringOf, msgP,
+    msgPP, msgPPP, msgU, msgUU, msgPU, msgPNN, msgB, msgRetU, msgViewport, msgScissor, msgReplaceRegion,
+    msgTextureDescriptor, msgDrawIndexed
+
+/// MTLCommandBufferStatusCompleted; an error status is the next number.
+const STATUS_COMPLETED: u64 = 4
+
+const SHADER = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct Uniforms {
+    float4x4 projectionMatrix;
+};
+
+struct VertexIn {
+    float2 position [[attribute(0)]];
+    float2 texCoords [[attribute(1)]];
+    uchar4 color [[attribute(2)]];
+};
+
+struct VertexOut {
+    float4 position [[position]];
+    float2 texCoords;
+    float4 color;
+};
+
+vertex VertexOut vertex_main(VertexIn in [[stage_in]],
+                             constant Uniforms &uniforms [[buffer(1)]]) {
+    VertexOut out;
+    out.position = uniforms.projectionMatrix * float4(in.position, 0, 1);
+    out.texCoords = in.texCoords;
+    out.color = float4(in.color) / float4(255.0);
+    return out;
+}
+
+fragment half4 fragment_main(VertexOut in [[stage_in]],
+                             texture2d<half, access::sample> texture [[texture(0)]],
+                             sampler textureSampler [[sampler(0)]]) {
+    half4 texColor = texture.sample(textureSampler, in.texCoords);
+    return half4(in.color) * texColor;
+}
+"""
+
+struct Buffer {
+    buffer: *void
+    length: usize
+    /// The command buffer that reads it, retained; nil when the buffer is free.
+    user: *void
+    /// The frame that used it last.
+    lastUse: u64
+}
+
+export class Renderer {
+    device: *void
+    pipeline: *void
+    depthStencil: *void
+    sampler: *void
+    whiteTexture: *void
+    buffers: Vec<Buffer>
+    frame: u64
+
+    fn init(self, device: *void) { self.device = device }
+
+    fn drop(self) {
+        for i in 0..self.buffers.length() {
+            local b = self.buffers.get(i)
+            if b.user != nil { send(b.user, "release") }
+            send(b.buffer, "release")
+        }
+        if self.pipeline != nil { send(self.pipeline, "release") }
+        if self.depthStencil != nil { send(self.depthStencil, "release") }
+        if self.sampler != nil { send(self.sampler, "release") }
+        if self.whiteTexture != nil { send(self.whiteTexture, "release") }
+    }
+
+    /// Makes the pipeline for a color target of `pixelFormat`, the sampler and the white texture. False with a message
+    /// on the output when Metal refuses one of them.
+    fn createDeviceObjects(self, pixelFormat: u64) -> bool {
+        local error: *void = nil
+        local source = String(SHADER)
+        local library = msgPPP(self.device, sel("newLibraryWithSource:options:error:"), nsString(&source), nil,
+            &error as *void)
+        if library == nil { return fail("the shader library", error) }
+        local vertexName = String("vertex_main")
+        local fragmentName = String("fragment_main")
+        local vertexFunction = send1(library, "newFunctionWithName:", nsString(&vertexName))
+        local fragmentFunction = send1(library, "newFunctionWithName:", nsString(&fragmentName))
+
+        local layout = send(cls("MTLVertexDescriptor"), "vertexDescriptor")
+        local attributes = send(layout, "attributes")
+        // MTLVertexFormatFloat2 = 29, MTLVertexFormatUChar4 = 3.
+        setAttribute(attributes, 0, 29, offsetOf(DrawVert, pos))
+        setAttribute(attributes, 1, 29, offsetOf(DrawVert, uv))
+        setAttribute(attributes, 2, 3, offsetOf(DrawVert, col))
+        local first = msgU(send(layout, "layouts"), sel("objectAtIndexedSubscript:"), 0)
+        msgU(first, sel("setStepRate:"), 1)
+        msgU(first, sel("setStepFunction:"), 1)     // per vertex
+        msgU(first, sel("setStride:"), sizeOf(DrawVert) as u64)
+
+        local descriptor = send(send(cls("MTLRenderPipelineDescriptor"), "alloc"), "init")
+        send1(descriptor, "setVertexFunction:", vertexFunction)
+        send1(descriptor, "setFragmentFunction:", fragmentFunction)
+        send1(descriptor, "setVertexDescriptor:", layout)
+        local color = msgU(send(descriptor, "colorAttachments"), sel("objectAtIndexedSubscript:"), 0)
+        msgU(color, sel("setPixelFormat:"), pixelFormat)
+        msgB(color, sel("setBlendingEnabled:"), true)
+        msgU(color, sel("setRgbBlendOperation:"), 0)             // add
+        msgU(color, sel("setSourceRGBBlendFactor:"), 4)          // source alpha
+        msgU(color, sel("setDestinationRGBBlendFactor:"), 5)     // one minus source alpha
+        msgU(color, sel("setAlphaBlendOperation:"), 0)
+        msgU(color, sel("setSourceAlphaBlendFactor:"), 1)        // one
+        msgU(color, sel("setDestinationAlphaBlendFactor:"), 5)
+        self.pipeline = msgPP(self.device, sel("newRenderPipelineStateWithDescriptor:error:"), descriptor,
+            &error as *void)
+        send(descriptor, "release")
+        send(vertexFunction, "release")
+        send(fragmentFunction, "release")
+        send(library, "release")
+        if self.pipeline == nil { return fail("the pipeline state", error) }
+
+        local depth = send(send(cls("MTLDepthStencilDescriptor"), "alloc"), "init")
+        msgB(depth, sel("setDepthWriteEnabled:"), false)
+        msgU(depth, sel("setDepthCompareFunction:"), 7)          // always
+        self.depthStencil = send1(self.device, "newDepthStencilStateWithDescriptor:", depth)
+        send(depth, "release")
+
+        local samplerDescriptor = send(send(cls("MTLSamplerDescriptor"), "alloc"), "init")
+        msgU(samplerDescriptor, sel("setMinFilter:"), 1)         // linear
+        msgU(samplerDescriptor, sel("setMagFilter:"), 1)
+        msgU(samplerDescriptor, sel("setMipFilter:"), 2)         // linear
+        self.sampler = send1(self.device, "newSamplerStateWithDescriptor:", samplerDescriptor)
+        send(samplerDescriptor, "release")
+
+        // MTLPixelFormatRGBA8Unorm = 70, shader read = 1.
+        local textureDescriptor = msgTextureDescriptor(cls("MTLTextureDescriptor"),
+            sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 70, 1, 1, false)
+        msgU(textureDescriptor, sel("setUsage:"), 1)
+        self.whiteTexture = send1(self.device, "newTextureWithDescriptor:", textureDescriptor)
+        local white: u32 = 0xFFFFFFFF
+        msgReplaceRegion(self.whiteTexture, sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+            MTLRegion { x: 0, y: 0, z: 0, width: 1, height: 1, depth: 1 }, 0, &white as *void, 4)
+        return self.depthStencil != nil && self.sampler != nil && self.whiteTexture != nil
+    }
+
+    /// A free buffer of at least `length` bytes, marked as read by `commandBuffer`.
+    fn takeBuffer(self, length: usize, commandBuffer: *void) -> *void {
+        local best: usize = self.buffers.length()
+        for i in 0..self.buffers.length() {
+            local b = self.buffers.get(i)
+            if b.user != nil && msgRetU(b.user, sel("status")) >= STATUS_COMPLETED {
+                send(b.user, "release")
+                b.user = nil
+            }
+            if b.user == nil && b.length >= length
+                && (best == self.buffers.length() || b.lastUse < self.buffers.get(best).lastUse) {
+                best = i
+            }
+        }
+        if best == self.buffers.length() {
+            // MTLResourceStorageModeShared = 0.
+            local made = msgUU(self.device, sel("newBufferWithLength:options:"), length as u64, 0)
+            if made == nil { return nil }
+            self.buffers.push(Buffer { buffer: made, length: length, user: nil, lastUse: 0 })
+        }
+        local b = self.buffers.get(best)
+        b.user = send(commandBuffer, "retain")
+        b.lastUse = self.frame
+        return b.buffer
+    }
+
+    /// Releases the free buffers that no frame used for a while.
+    fn purgeBuffers(self) {
+        local i: usize = 0
+        while i < self.buffers.length() {
+            local b = self.buffers.get(i)
+            if b.user == nil && b.lastUse + 120 < self.frame {
+                send(b.buffer, "release")
+                self.buffers.swapRemove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    fn setupRenderState(self, data: *DrawData, encoder: *void, vertexBuffer: *void, fbWidth: i32, fbHeight: i32) {
+        msgU(encoder, sel("setCullMode:"), 0)
+        send1(encoder, "setDepthStencilState:", self.depthStencil)
+        msgViewport(encoder, sel("setViewport:"), MTLViewport {
+            originX: 0.0, originY: 0.0, width: fbWidth as f64, height: fbHeight as f64, znear: 0.0, zfar: 1.0 })
+
+        local l = data.displayPos.x
+        local r = data.displayPos.x + data.displaySize.x
+        local t = data.displayPos.y
+        local b = data.displayPos.y + data.displaySize.y
+        local n: f32 = 0.0
+        local f: f32 = 1.0
+        local projection: [f32; 16] = [
+            2.0 / (r - l), 0.0, 0.0, 0.0,
+            0.0, 2.0 / (t - b), 0.0, 0.0,
+            0.0, 0.0, 1.0 / (f - n), 0.0,
+            (r + l) / (l - r), (t + b) / (b - t), n / (f - n), 1.0,
+        ]
+        msgPNN(encoder, sel("setVertexBytes:length:atIndex:"), &projection[0] as *void, 64, 1)
+        send1(encoder, "setRenderPipelineState:", self.pipeline)
+        msgPU(encoder, sel("setFragmentSamplerState:atIndex:"), self.sampler, 0)
+        msgPNN(encoder, sel("setVertexBuffer:offset:atIndex:"), vertexBuffer, 0, 0)
+    }
+
+    /// ImGui_ImplMetal_RenderDrawData: encodes the frame into `encoder`, which belongs to `commandBuffer`.
+    fn renderDrawData(self, data: *DrawData, commandBuffer: *void, encoder: *void) {
+        // Nothing is drawn while minimized. A retina display has more framebuffer pixels than logical units.
+        local fbWidth = (data.displaySize.x * data.framebufferScale.x + 0.5) as i32
+        local fbHeight = (data.displaySize.y * data.framebufferScale.y + 0.5) as i32
+        if fbWidth <= 0 || fbHeight <= 0 || data.totalVtxCount == 0 { return }
+
+        self.frame += 1
+        self.purgeBuffers()
+        local vertexBuffer = self.takeBuffer(data.totalVtxCount * sizeOf(DrawVert), commandBuffer)
+        local indexBuffer = self.takeBuffer(data.totalIdxCount * sizeOf(u16), commandBuffer)
+        if vertexBuffer == nil || indexBuffer == nil { return }
+        self.setupRenderState(data, encoder, vertexBuffer, fbWidth, fbHeight)
+
+        local clipOff = data.displayPos
+        local clipScale = data.framebufferScale
+        local vtxBytes = send(vertexBuffer, "contents") as *u8
+        local idxBytes = send(indexBuffer, "contents") as *u8
+        local vertexBufferOffset: usize = 0
+        local indexBufferOffset: usize = 0
+        for n in 0..data.cmdLists.length() {
+            local list: *DrawList = *data.cmdLists.get(n)
+            local vtxSize = list.vtxBuffer.length() * sizeOf(DrawVert)
+            local idxSize = list.idxBuffer.length() * sizeOf(u16)
+            memcpy((vtxBytes as usize + vertexBufferOffset) as *void, list.vtxBuffer.slot(0) as *void, vtxSize)
+            memcpy((idxBytes as usize + indexBufferOffset) as *void, list.idxBuffer.slot(0) as *void, idxSize)
+
+            for i in 0..list.cmdBuffer.length() {
+                local cmd = list.cmdBuffer.get(i)
+                // The clip rectangle in framebuffer pixels, clamped: Metal refuses a scissor outside the target.
+                local minX = (cmd.clipRect.x - clipOff.x) * clipScale.x
+                local minY = (cmd.clipRect.y - clipOff.y) * clipScale.y
+                local maxX = (cmd.clipRect.z - clipOff.x) * clipScale.x
+                local maxY = (cmd.clipRect.w - clipOff.y) * clipScale.y
+                if minX < 0.0 { minX = 0.0 }
+                if minY < 0.0 { minY = 0.0 }
+                if maxX > fbWidth as f32 { maxX = fbWidth as f32 }
+                if maxY > fbHeight as f32 { maxY = fbHeight as f32 }
+                if maxX <= minX || maxY <= minY || cmd.elemCount == 0 { continue }
+                msgScissor(encoder, sel("setScissorRect:"), MTLScissorRect {
+                    x: minX as u64, y: minY as u64,
+                    width: maxX as u64 - minX as u64, height: maxY as u64 - minY as u64 })
+                msgPU(encoder, sel("setFragmentTexture:atIndex:"), self.whiteTexture, 0)
+                msgUU(encoder, sel("setVertexBufferOffset:atIndex:"),
+                    (vertexBufferOffset + cmd.vtxOffset as usize * sizeOf(DrawVert)) as u64, 0)
+                // MTLPrimitiveTypeTriangle = 3, MTLIndexTypeUInt16 = 0.
+                msgDrawIndexed(encoder,
+                    sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), 3,
+                    cmd.elemCount as u64, 0, indexBuffer,
+                    (indexBufferOffset + cmd.idxOffset as usize * sizeOf(u16)) as u64)
+            }
+            vertexBufferOffset += vtxSize
+            indexBufferOffset += idxSize
+        }
+    }
+}
+
+fn setAttribute(attributes: *void, index: u64, format: u64, offset: usize) {
+    local a = msgU(attributes, sel("objectAtIndexedSubscript:"), index)
+    msgU(a, sel("setFormat:"), format)
+    msgU(a, sel("setOffset:"), offset as u64)
+    msgU(a, sel("setBufferIndex:"), 0)
+}
+
+fn fail(what: str, error: *void) -> bool {
+    local reason = error == nil ? String() : stringOf(send(error, "localizedDescription"))
+    println("imgui metal: could not create {}: {}", what, &reason)
+    return false
+}

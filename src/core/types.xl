@@ -1,0 +1,36 @@
+// The basic types of imgui.h: ImVec2, ImVec4 and the packed color, with the math helpers of imgui_internal.h.
+
+from "std/math" import sqrt
+
+/// ImVec2.
+export struct Vec2 { x: f32, y: f32 }
+
+/// ImVec4. A clip rectangle holds its top-left corner in `x`, `y` and its bottom-right one in `z`, `w`.
+export struct Vec4 { x: f32, y: f32, z: f32, w: f32 }
+
+export fn vec2(x: f32, y: f32) -> Vec2 { return Vec2 { x: x, y: y } }
+
+/// IM_COL32_A_MASK.
+export const COL32_A_MASK: u32 = 0xFF000000
+
+/// IM_COL32: red in the lowest byte, alpha in the highest.
+export fn col32(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    return (a as u32 << 24) | (b as u32 << 16) | (g as u32 << 8) | (r as u32)
+}
+
+/// ImMin and ImMax: the second argument wins when one of them is NaN, as in C++.
+export fn minF(a: f32, b: f32) -> f32 { return a < b ? a : b }
+export fn maxF(a: f32, b: f32) -> f32 { return a >= b ? a : b }
+
+export fn isTruncated(x: f32) -> bool { return (x as i32) as f32 == x }
+
+/// ImFloor.
+export fn floorF(f: f32) -> f32 {
+    local i = f as i32
+    return (f >= 0.0 || i as f32 == f) ? i as f32 : (i - 1) as f32
+}
+
+export fn sqrtF(x: f32) -> f32 { return sqrt(x as f64) as f32 }
+
+/// ImRsqrtPrecise without SSE: the C++ side of the parity test is built with IMGUI_DISABLE_SSE.
+export fn rsqrtPrecise(x: f32) -> f32 { return 1.0 / sqrtF(x) }

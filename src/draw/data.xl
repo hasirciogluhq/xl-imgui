@@ -1,0 +1,36 @@
+// ImDrawData: what a renderer draws in one frame.
+
+from "std" import Vec
+from "../core/types" import Vec2
+from "list" import DrawList
+
+export class DrawData {
+    /// Not owned: the lists live longer than the frame.
+    cmdLists: Vec<*DrawList>
+    totalVtxCount: usize
+    totalIdxCount: usize
+    /// The top-left of the visible area, in logical units.
+    displayPos: Vec2
+    displaySize: Vec2
+    framebufferScale: Vec2
+
+    fn init(self) {
+        self.framebufferScale = Vec2 { x: 1.0, y: 1.0 }
+    }
+
+    /// Empties it for a new frame.
+    fn clear(self) {
+        self.cmdLists.clear()
+        self.totalVtxCount = 0
+        self.totalIdxCount = 0
+    }
+
+    /// Adds a finished list. A list with nothing to draw is left out.
+    fn addDrawList(self, list: *DrawList) {
+        list.popUnusedDrawCmd()
+        if list.cmdBuffer.length() == 0 { return }
+        self.cmdLists.push(list)
+        self.totalVtxCount += list.vtxBuffer.length()
+        self.totalIdxCount += list.idxBuffer.length()
+    }
+}

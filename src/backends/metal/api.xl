@@ -1,0 +1,92 @@
+// What the Metal backend needs from the system: the Objective-C runtime, one declaration of `objc_msgSend` per
+// prototype (it is not variadic-safe on arm64), the Metal structs that go by value, and the loader of QuartzCore.
+//
+// xl-window has helpers like these, but they are its internals: this library uses only its public API.
+
+#if os != "macos"
+#error "the Metal backend is for macOS"
+#endif
+
+from "std" import String
+from "std/str" import fromC
+
+@repr(c) export struct NSSize { width: f64, height: f64 }
+@repr(c) export struct MTLViewport { originX: f64, originY: f64, width: f64, height: f64, znear: f64, zfar: f64 }
+@repr(c) export struct MTLScissorRect { x: u64, y: u64, width: u64, height: u64 }
+@repr(c) export struct MTLRegion { x: u64, y: u64, z: u64, width: u64, height: u64, depth: u64 }
+@repr(c) export struct MTLClearColor { red: f64, green: f64, blue: f64, alpha: f64 }
+
+// ---- runtime, Metal, libSystem -------------------------------------------------------------------------------------
+
+@library("objc") export declare fn objc_getClass(name: *u8) -> *void
+@library("objc") export declare fn sel_registerName(name: *u8) -> *void
+@library("objc") export declare fn objc_autoreleasePoolPush() -> *void
+@library("objc") export declare fn objc_autoreleasePoolPop(pool: *void)
+@library("Metal") export declare fn MTLCreateSystemDefaultDevice() -> *void
+@library("System") export declare fn dlopen(path: *u8, mode: i32) -> *void
+
+// ---- objc_msgSend, named by its argument types ---------------------------------------------------------------------
+
+@library("objc") @mangle("objc_msgSend") export declare fn msg(r: *void, s: *void) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgP(r: *void, s: *void, a: *void) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgPP(r: *void, s: *void, a: *void, b: *void) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgPPP(r: *void, s: *void, a: *void, b: *void,
+    c: *void) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgPUU(r: *void, s: *void, a: *void, b: u64, c: u64) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgU(r: *void, s: *void, a: u64) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgUU(r: *void, s: *void, a: u64, b: u64) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgPU(r: *void, s: *void, a: *void, b: u64)
+@library("objc") @mangle("objc_msgSend") export declare fn msgPNN(r: *void, s: *void, a: *void, b: u64, c: u64)
+@library("objc") @mangle("objc_msgSend") export declare fn msgB(r: *void, s: *void, a: bool) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgD(r: *void, s: *void, a: f64) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetU(r: *void, s: *void) -> u64
+@library("objc") @mangle("objc_msgSend") export declare fn msgSize(r: *void, s: *void, size: NSSize)
+@library("objc") @mangle("objc_msgSend") export declare fn msgViewport(r: *void, s: *void, v: MTLViewport)
+@library("objc") @mangle("objc_msgSend") export declare fn msgScissor(r: *void, s: *void, v: MTLScissorRect)
+@library("objc") @mangle("objc_msgSend") export declare fn msgClearColor(r: *void, s: *void, v: MTLClearColor)
+/// `replaceRegion:mipmapLevel:withBytes:bytesPerRow:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgReplaceRegion(r: *void, s: *void, region: MTLRegion,
+    level: u64, bytes: *void, bytesPerRow: u64)
+/// `texture2DDescriptorWithPixelFormat:width:height:mipmapped:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgTextureDescriptor(r: *void, s: *void, format: u64,
+    width: u64, height: u64, mipmapped: bool) -> *void
+/// `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgDrawIndexed(r: *void, s: *void, primitive: u64,
+    indexCount: u64, indexType: u64, indexBuffer: *void, indexOffset: u64)
+
+// ---- helpers -------------------------------------------------------------------------------------------------------
+
+/// The class named `name`.
+export fn cls(name: *u8) -> *void { return objc_getClass(name) }
+
+/// The selector named `name`.
+export fn sel(name: *u8) -> *void { return sel_registerName(name) }
+
+/// `[r name]`.
+export fn send(r: *void, name: *u8) -> *void { return msg(r, sel_registerName(name)) }
+
+/// `[r name a]`.
+export fn send1(r: *void, name: *u8, a: *void) -> *void { return msgP(r, sel_registerName(name), a) }
+
+/// An autoreleased NSString with a copy of the UTF-8 bytes of `s`.
+export fn nsString(s: *String) -> *void {
+    local bytes = s.asStr()
+    // NSUTF8StringEncoding = 4.
+    local o = msgPUU(send(cls("NSString"), "alloc"), sel("initWithBytes:length:encoding:"), bytes.ptr as *void,
+        bytes.len as u64, 4)
+    return send(o, "autorelease")
+}
+
+/// A copy of the text of an NSString, empty for nil.
+export fn stringOf(ns: *void) -> String {
+    if ns == nil { return String() }
+    local p = send(ns, "UTF8String") as *u8
+    if p == nil { return String() }
+    return String(fromC(p))
+}
+
+/// Loads a framework the program does not link, so that its classes exist. False when it is missing.
+export fn loadFramework(path: str) -> bool {
+    // RTLD_LAZY = 1.
+    return dlopen(path.ptr, 1) != nil
+}

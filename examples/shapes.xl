@@ -1,0 +1,222 @@
+// The first thing to see: a window of xl-window, its mouse in ImGuiIO, a draw list and the Metal renderer. macOS only.
+//
+// The square follows the mouse, the button changes its color under the mouse and counts clicks, the wheel moves the bar,
+// and the pink rectangle is cut by a clip rectangle. There is no text yet; the clicks are printed.
+//
+// Arguments: `--frames N` exits after N frames (for automated runs).
+
+from "std" import println, Option, Result, String
+from "std/str" import eq, fromC
+from "std/str/num" import toI64
+from "github.com/hasirciogluhq/xl-window" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId,
+    WindowEvent, RawWindowHandle, windowAttributes, logical
+from "../src" import IO, DrawList, DrawListSharedData, DrawData, vec2, col32
+from "../src/backends/xlwindow" import processEvent, newFrame
+from "../src/backends/metal" import Renderer
+from "../src/backends/metal/api" import MTLCreateSystemDefaultDevice, MTLClearColor, NSSize, cls, send, sel, send1,
+    msgU, msgB, msgD, msgSize, msgClearColor, loadFramework, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+
+@library("System") declare fn clock_gettime_nsec_np(clock: u32) -> u64
+
+/// MTLPixelFormatBGRA8Unorm.
+const BGRA8: u64 = 80
+
+class App : ApplicationHandler {
+    window: *Window
+    device: *void
+    queue: *void
+    layer: *void
+    renderer: *Renderer
+    io: *IO
+    shared: *DrawListSharedData
+    list: *DrawList
+    data: *DrawData
+    lastNanos: i64
+    wasDown: bool
+    clicks: i32
+    scrolled: f32
+    frames: i64
+    maxFrames: i64
+
+    override fn resumed(self, el: *ActiveEventLoop) {
+        local attrs = windowAttributes()
+        attrs.title = String("xl-imgui: shapes")
+        attrs.innerSize = Option.Some(logical(640.0, 400.0))
+        switch el.createWindow(&attrs) {
+            case Result.Ok(w) { self.window = w }
+            case Result.Err(e) {
+                println("could not create the window: {}", &e.message)
+                el.exit()
+                return
+            }
+        }
+        if !self.createSurface() {
+            el.exit()
+            return
+        }
+        self.window.requestRedraw()
+    }
+
+    /// The Metal device, its queue and a CAMetalLayer on the view of the window.
+    fn createSurface(self) -> bool {
+        if !loadFramework("/System/Library/Frameworks/QuartzCore.framework/QuartzCore") { return false }
+        self.device = MTLCreateSystemDefaultDevice()
+        if self.device == nil {
+            println("no Metal device")
+            return false
+        }
+        self.queue = send(self.device, "newCommandQueue")
+        self.layer = send(cls("CAMetalLayer"), "layer")
+        send1(self.layer, "setDevice:", self.device)
+        msgU(self.layer, sel("setPixelFormat:"), BGRA8)
+        switch self.window.rawWindowHandle() {
+            case RawWindowHandle.AppKit(view, _) {
+                send1(view, "setLayer:", self.layer)
+                msgB(view, sel("setWantsLayer:"), true)
+            }
+            default {
+                println("this example needs AppKit")
+                return false
+            }
+        }
+        self.renderer = new Renderer(self.device)
+        return self.renderer.createDeviceObjects(BGRA8)
+    }
+
+    override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
+        // Events still come while the window closes, after `exiting` deleted it.
+        if self.window == nil { return }
+        processEvent(self.io, self.window, ev)
+        switch *ev {
+            case WindowEvent.CloseRequested { el.exit() }
+            case WindowEvent.RedrawRequested {
+                local pool = objc_autoreleasePoolPush()
+                self.frame()
+                objc_autoreleasePoolPop(pool)
+                self.frames += 1
+                if self.maxFrames > 0 && self.frames >= self.maxFrames {
+                    println("drew {} frames, {} vertices in the last one", self.frames, self.data.totalVtxCount)
+                    el.exit()
+                } else {
+                    self.window.requestRedraw()
+                }
+            }
+            default { }
+        }
+    }
+
+    /// The widgets come with the core; until then the example does their work by hand.
+    fn ui(self) {
+        local io = self.io
+        local list = self.list
+        list.resetForNewFrame()
+        list.pushClipRect(vec2(0.0, 0.0), io.displaySize)
+
+        list.addRectFilled(vec2(40.0, 40.0), vec2(360.0, 260.0), col32(36, 36, 44, 255))
+        list.addRectFilledMultiColor(vec2(40.0, 40.0), vec2(360.0, 64.0), col32(41, 74, 122, 255),
+            col32(66, 150, 250, 255), col32(66, 150, 250, 255), col32(41, 74, 122, 255))
+
+        local m = io.mousePos
+        local hovered = m.x >= 60.0 && m.x < 220.0 && m.y >= 90.0 && m.y < 130.0
+        local down = io.mouseDown[0]
+        if hovered && self.wasDown && !down {
+            self.clicks += 1
+            println("click {}", self.clicks)
+        }
+        self.wasDown = down && (hovered || self.wasDown)
+        local color = hovered ? (down ? col32(15, 135, 250, 255) : col32(66, 150, 250, 255)) : col32(55, 90, 140, 255)
+        list.addRectFilled(vec2(60.0, 90.0), vec2(220.0, 130.0), color)
+
+        // One mark for each click.
+        for i in 0..self.clicks % 16 {
+            local x = 60.0 + i as f32 * 18.0
+            list.addRectFilled(vec2(x, 145.0), vec2(x + 12.0, 157.0), col32(120, 220, 120, 255))
+        }
+
+        self.scrolled += io.mouseWheel * 20.0
+        if self.scrolled < 0.0 { self.scrolled = 0.0 }
+        if self.scrolled > 260.0 { self.scrolled = 260.0 }
+        list.addRectFilled(vec2(60.0, 180.0), vec2(340.0, 190.0), col32(70, 70, 80, 255))
+        list.addRectFilled(vec2(60.0 + self.scrolled, 175.0), vec2(80.0 + self.scrolled, 195.0),
+            col32(250, 190, 60, 255))
+
+        list.addTriangleFilled(vec2(430.5, 60.5), vec2(560.5, 230.5), vec2(400.5, 200.5), col32(150, 100, 230, 255))
+
+        list.pushClipRect(vec2(60.0, 210.0), vec2(200.0, 245.0), true)
+        list.addRectFilled(vec2(40.0, 200.0), vec2(330.0, 300.0), col32(230, 90, 150, 255))
+        list.popClipRect()
+
+        if m.x >= 0.0 && m.y >= 0.0 {
+            list.addRectFilled(vec2(m.x - 6.0, m.y - 6.0), vec2(m.x + 6.0, m.y + 6.0), col32(255, 255, 255, 180))
+        }
+    }
+
+    fn frame(self) {
+        // 8 is CLOCK_UPTIME_RAW.
+        local now = clock_gettime_nsec_np(8) as i64
+        local delta = self.lastNanos == 0 ? 1.0 / 60.0 : ((now - self.lastNanos) as f64 / 1.0e9) as f32
+        self.lastNanos = now
+        newFrame(self.io, self.window, delta)
+        self.io.updateInputEvents()
+        self.ui()
+
+        self.data.clear()
+        self.data.displaySize = self.io.displaySize
+        self.data.framebufferScale = self.io.displayFramebufferScale
+        self.data.addDrawList(self.list)
+
+        local size = self.window.innerSize()
+        if size.width == 0 || size.height == 0 { return }
+        msgD(self.layer, sel("setContentsScale:"), self.window.scaleFactor())
+        msgSize(self.layer, sel("setDrawableSize:"), NSSize { width: size.width as f64, height: size.height as f64 })
+        local drawable = send(self.layer, "nextDrawable")
+        if drawable == nil { return }
+
+        local commandBuffer = send(self.queue, "commandBuffer")
+        local pass = send(cls("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        local color = msgU(send(pass, "colorAttachments"), sel("objectAtIndexedSubscript:"), 0)
+        send1(color, "setTexture:", send(drawable, "texture"))
+        msgU(color, sel("setLoadAction:"), 2)       // clear
+        msgU(color, sel("setStoreAction:"), 1)      // store
+        msgClearColor(color, sel("setClearColor:"), MTLClearColor { red: 0.10, green: 0.11, blue: 0.13, alpha: 1.0 })
+
+        local encoder = send1(commandBuffer, "renderCommandEncoderWithDescriptor:", pass)
+        self.renderer.renderDrawData(self.data, commandBuffer, encoder)
+        send(encoder, "endEncoding")
+        send1(commandBuffer, "presentDrawable:", drawable)
+        send(commandBuffer, "commit")
+    }
+
+    override fn exiting(self, el: *ActiveEventLoop) {
+        if self.renderer != nil { delete self.renderer }
+        self.renderer = nil
+        if self.queue != nil { send(self.queue, "release") }
+        if self.device != nil { send(self.device, "release") }
+        self.queue = nil
+        self.device = nil
+        if self.window != nil { delete self.window }
+        self.window = nil
+    }
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local el = EventLoop()
+    local app = new App()
+    defer delete app
+    app.io = new IO()
+    defer delete app.io
+    app.shared = new DrawListSharedData()
+    defer delete app.shared
+    app.list = new DrawList(app.shared)
+    defer delete app.list
+    app.data = new DrawData()
+    defer delete app.data
+    for i in 1..argc {
+        if eq(fromC(argv[i]), "--frames") && i + 1 < argc {
+            local text = String(fromC(argv[i + 1]))
+            local n: i64 = 0
+            if toI64(&text, &n) { app.maxFrames = n }
+        }
+    }
+    return el.runApp(app as *ApplicationHandler)
+}

@@ -1,0 +1,412 @@
+// ImDrawList of imgui_draw.cpp: vertices, indices and draw commands. The functions keep the order and the arithmetic of
+// the original, because the parity test compares their output bit by bit.
+//
+// Not ported yet: textures (`textureId` stays 0, the white texel), callbacks, the channel splitter, paths, rounding,
+// lines and text.
+
+from "std" import Vec
+from "../core/types" import Vec2, Vec4, COL32_A_MASK, minF, maxF, isTruncated, sqrtF, rsqrtPrecise
+
+/// ImDrawFlags, the ones used so far.
+export const DRAW_JOIN_MITER: u32 = 1 << 10
+export const DRAW_AA_FILL: u32 = 1 << 12
+export const DRAW_AA_LINES: u32 = 1 << 13
+export const DRAW_STROKE_LEGACY: u32 = 7 << 17
+export const DRAW_USE_VTX_OFFSET: u32 = 1 << 22
+const DRAW_STROKE_MASK: u32 = 7 << 17
+
+const POLYLINE_MITER_ANGLE_LIMIT: f32 = -0.9999619
+const POLYLINE_MITER_LIMIT: f32 = 4.0
+const POLYLINE_CONVEX_POLY_MAX_BEVELS: usize = 2
+
+/// ImDrawVert, 20 bytes.
+@repr(c) export struct DrawVert { pos: Vec2, uv: Vec2, col: u32 }
+
+/// ImDrawCmd: one draw call.
+export struct DrawCmd {
+    clipRect: Vec4
+    textureId: u64
+    /// Added to every index of the command.
+    vtxOffset: u32
+    idxOffset: u32
+    elemCount: u32
+}
+
+/// ImDrawListSharedData, the fields used so far.
+export class DrawListSharedData {
+    texUvWhitePixel: Vec2
+    clipRectFullscreen: Vec4
+    initialDrawFlags: u32
+    tempBuffer: Vec<Vec2>
+
+    fn init(self) {
+        self.texUvWhitePixel = Vec2 { x: 0.0, y: 0.0 }
+        self.clipRectFullscreen = Vec4 { x: -8192.0, y: -8192.0, z: 8192.0, w: 8192.0 }
+        self.initialDrawFlags = DRAW_AA_FILL | DRAW_AA_LINES
+    }
+}
+
+export class DrawList {
+    cmdBuffer: Vec<DrawCmd>
+    /// ImDrawIdx is 16 bits.
+    idxBuffer: Vec<u16>
+    vtxBuffer: Vec<DrawVert>
+    flags: u32
+    data: *DrawListSharedData
+    headerClipRect: Vec4
+    headerTextureId: u64
+    headerVtxOffset: u32
+    vtxCurrentIdx: u32
+    vtxWrite: usize
+    idxWrite: usize
+    clipRectStack: Vec<Vec4>
+    fringeScale: f32
+    invFringeScale: f32
+    fringeScaleIsInteger: bool
+
+    fn init(self, data: *DrawListSharedData) {
+        self.data = data
+        self.setPixelDensity(1.0)
+    }
+
+    /// _ResetForNewFrame. Call it before the first primitive of every frame.
+    fn resetForNewFrame(self) {
+        self.cmdBuffer.clear()
+        self.idxBuffer.clear()
+        self.vtxBuffer.clear()
+        self.flags = self.data.initialDrawFlags
+        self.headerClipRect = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+        self.headerTextureId = 0
+        self.headerVtxOffset = 0
+        self.vtxCurrentIdx = 0
+        self.vtxWrite = 0
+        self.idxWrite = 0
+        self.clipRectStack.clear()
+        self.cmdBuffer.push(DrawCmd {})
+    }
+
+    /// _SetPixelDensity.
+    fn setPixelDensity(self, pixelDensity: f32) {
+        self.fringeScale = 1.0 / pixelDensity
+        self.invFringeScale = pixelDensity
+        self.fringeScaleIsInteger = isTruncated(self.invFringeScale)
+    }
+
+    fn addDrawCmd(self) {
+        self.cmdBuffer.push(DrawCmd {
+            clipRect: self.headerClipRect,
+            textureId: self.headerTextureId,
+            vtxOffset: self.headerVtxOffset,
+            idxOffset: self.idxBuffer.length() as u32,
+            elemCount: 0,
+        })
+    }
+
+    /// _PopUnusedDrawCmd: the list takes no more primitives after it.
+    fn popUnusedDrawCmd(self) {
+        while self.cmdBuffer.length() > 0 && self.cmdBuffer.last().elemCount == 0 { self.cmdBuffer.pop() }
+    }
+
+    /// _OnChangedClipRect.
+    fn onChangedClipRect(self) {
+        local n = self.cmdBuffer.length()
+        local curr = self.cmdBuffer.get(n - 1)
+        if curr.elemCount != 0 && !sameRect(curr.clipRect, self.headerClipRect) {
+            self.addDrawCmd()
+            return
+        }
+        if curr.elemCount == 0 && n > 1 {
+            local prev = self.cmdBuffer.get(n - 2)
+            if sameRect(self.headerClipRect, prev.clipRect) && self.headerTextureId == prev.textureId
+                && self.headerVtxOffset == prev.vtxOffset && prev.idxOffset + prev.elemCount == curr.idxOffset {
+                self.cmdBuffer.pop()
+                return
+            }
+        }
+        curr.clipRect = self.headerClipRect
+    }
+
+    /// _OnChangedVtxOffset.
+    fn onChangedVtxOffset(self) {
+        self.vtxCurrentIdx = 0
+        local curr = self.cmdBuffer.last()
+        if curr.elemCount != 0 {
+            self.addDrawCmd()
+            return
+        }
+        curr.vtxOffset = self.headerVtxOffset
+    }
+
+    /// Scissoring of the renderer. It does not clip the vertices.
+    fn pushClipRect(self, min: Vec2, max: Vec2, intersectWithCurrent: bool = false) {
+        local cr = Vec4 { x: min.x, y: min.y, z: max.x, w: max.y }
+        if intersectWithCurrent {
+            local current = self.headerClipRect
+            if cr.x < current.x { cr.x = current.x }
+            if cr.y < current.y { cr.y = current.y }
+            if cr.z > current.z { cr.z = current.z }
+            if cr.w > current.w { cr.w = current.w }
+        }
+        cr.z = maxF(cr.x, cr.z)
+        cr.w = maxF(cr.y, cr.w)
+        self.clipRectStack.push(cr)
+        self.headerClipRect = cr
+        self.onChangedClipRect()
+    }
+
+    fn pushClipRectFullScreen(self) {
+        local c = self.data.clipRectFullscreen
+        self.pushClipRect(Vec2 { x: c.x, y: c.y }, Vec2 { x: c.z, y: c.w })
+    }
+
+    fn popClipRect(self) {
+        self.clipRectStack.pop()
+        local n = self.clipRectStack.length()
+        self.headerClipRect = n == 0 ? self.data.clipRectFullscreen : *self.clipRectStack.get(n - 1)
+        self.onChangedClipRect()
+    }
+
+    /// PrimReserve: room for the indices and vertices of the primitive that follows.
+    fn primReserve(self, idxCount: usize, vtxCount: usize) {
+        if self.vtxCurrentIdx as usize + vtxCount >= (1 << 16) && (self.flags & DRAW_USE_VTX_OFFSET) != 0 {
+            self.headerVtxOffset = self.vtxBuffer.length() as u32
+            self.onChangedVtxOffset()
+        }
+        self.cmdBuffer.last().elemCount += idxCount as u32
+        self.vtxWrite = self.vtxBuffer.length()
+        for _ in 0..vtxCount { self.vtxBuffer.push(DrawVert {}) }
+        self.idxWrite = self.idxBuffer.length()
+        for _ in 0..idxCount { self.idxBuffer.push(0) }
+    }
+
+    fn primUnreserve(self, idxCount: usize, vtxCount: usize) {
+        self.cmdBuffer.last().elemCount -= idxCount as u32
+        self.vtxBuffer.truncate(self.vtxBuffer.length() - vtxCount)
+        self.idxBuffer.truncate(self.idxBuffer.length() - idxCount)
+    }
+
+    fn writeVtx(self, x: f32, y: f32, uv: Vec2, col: u32) {
+        *self.vtxBuffer.get(self.vtxWrite) = DrawVert { pos: Vec2 { x: x, y: y }, uv: uv, col: col }
+        self.vtxWrite += 1
+        self.vtxCurrentIdx += 1
+    }
+
+    fn writeTri(self, a: u32, b: u32, c: u32) {
+        *self.idxBuffer.get(self.idxWrite) = a as u16
+        *self.idxBuffer.get(self.idxWrite + 1) = b as u16
+        *self.idxBuffer.get(self.idxWrite + 2) = c as u16
+        self.idxWrite += 3
+    }
+
+    /// PrimRect, after `primReserve(6, 4)`.
+    fn primRect(self, a: Vec2, c: Vec2, col: u32) {
+        local uv = self.data.texUvWhitePixel
+        local idx = self.vtxCurrentIdx
+        self.writeTri(idx, idx + 1, idx + 2)
+        self.writeTri(idx, idx + 2, idx + 3)
+        self.writeVtx(a.x, a.y, uv, col)
+        self.writeVtx(c.x, a.y, uv, col)
+        self.writeVtx(c.x, c.y, uv, col)
+        self.writeVtx(a.x, c.y, uv, col)
+    }
+
+    /// AddRectFilled with square corners.
+    fn addRectFilled(self, min: Vec2, max: Vec2, col: u32) {
+        if (col & COL32_A_MASK) == 0 { return }
+        local width = max.x - min.x
+        local height = max.y - min.y
+        local minDim = minF(width, height)
+
+        if (self.flags & DRAW_STROKE_MASK) == DRAW_STROKE_LEGACY {
+            self.primReserve(6, 4)
+            self.primRect(min, max, col)
+            return
+        }
+
+        // Smaller than a pixel in one dimension.
+        if minDim < self.fringeScale {
+            if minDim < (1.0 / 255.0) * self.fringeScale { return }
+            if width < self.fringeScale {
+                col = alphaMultiply(col, width * self.invFringeScale)
+                width = self.fringeScale
+            }
+            if height < self.fringeScale {
+                col = alphaMultiply(col, height * self.invFringeScale)
+                height = self.fringeScale
+            }
+            local thin: [Vec2; 4] = [min, Vec2 { x: min.x + width, y: min.y },
+                Vec2 { x: min.x + width, y: min.y + height }, Vec2 { x: min.x, y: min.y + height }]
+            self.addConvexPolyFilled(thin[0..], col, DRAW_JOIN_MITER)
+            return
+        }
+
+        if self.fringeScaleIsInteger && isTruncated(min.x) && isTruncated(min.y) && isTruncated(max.x)
+            && isTruncated(max.y) {
+            self.primReserve(6, 4)
+            self.primRect(min, max, col)
+            return
+        }
+
+        local points: [Vec2; 4] = [min, Vec2 { x: max.x, y: min.y }, max, Vec2 { x: min.x, y: max.y }]
+        self.addConvexPolyFilled(points[0..], col, DRAW_JOIN_MITER)
+    }
+
+    /// Corners in the order top-left, top-right, bottom-right, bottom-left.
+    fn addRectFilledMultiColor(self, min: Vec2, max: Vec2, upperLeft: u32, upperRight: u32, bottomRight: u32,
+        bottomLeft: u32) {
+        if ((upperLeft | upperRight | bottomRight | bottomLeft) & COL32_A_MASK) == 0 { return }
+        local uv = self.data.texUvWhitePixel
+        self.primReserve(6, 4)
+        local idx = self.vtxCurrentIdx
+        self.writeTri(idx, idx + 1, idx + 2)
+        self.writeTri(idx, idx + 2, idx + 3)
+        self.writeVtx(min.x, min.y, uv, upperLeft)
+        self.writeVtx(max.x, min.y, uv, upperRight)
+        self.writeVtx(max.x, max.y, uv, bottomRight)
+        self.writeVtx(min.x, max.y, uv, bottomLeft)
+    }
+
+    fn addTriangleFilled(self, p1: Vec2, p2: Vec2, p3: Vec2, col: u32) {
+        if (col & COL32_A_MASK) == 0 { return }
+        local points: [Vec2; 3] = [p1, p2, p3]
+        self.addConvexPolyFilled(points[0..], col)
+    }
+
+    /// The points of a convex polygon, clockwise.
+    fn addConvexPolyFilled(self, points: []Vec2, col: u32, flags: u32 = 0) {
+        local count = points.len
+        if count < 3 || (col & COL32_A_MASK) == 0 { return }
+
+        local uv = self.data.texUvWhitePixel
+        flags |= self.flags
+        if (flags & DRAW_AA_FILL) == 0 {
+            self.primReserve((count - 2) * 3, count)
+            local base = self.vtxCurrentIdx
+            for i in 0..count { self.writeVtx(points[i].x, points[i].y, uv, col) }
+            for i in 2..count { self.writeTri(base, base + i as u32 - 1, base + i as u32) }
+            return
+        }
+
+        // Anti-aliased fill.
+        local halfAa = self.fringeScale * 0.5
+        local colTrans = col & ~COL32_A_MASK
+        local mitersOnly = (flags & DRAW_JOIN_MITER) != 0
+        local miterLimitSqr = POLYLINE_MITER_LIMIT * POLYLINE_MITER_LIMIT
+
+        local idxCount = ((count - 2) + count * 2 + POLYLINE_CONVEX_POLY_MAX_BEVELS) * 3
+        local vtxCount = count * 2 + POLYLINE_CONVEX_POLY_MAX_BEVELS
+        self.primReserve(idxCount, vtxCount)
+        local startVtx = self.vtxWrite
+        local startIdx = self.idxWrite
+
+        // Normals in the first `count` entries of the temporary buffer, squared segment lengths in the next ones.
+        self.data.tempBuffer.clear()
+        for _ in 0..count * 2 { self.data.tempBuffer.push(Vec2 {}) }
+        local i0 = count - 1
+        for i1 in 0..count {
+            local p0 = points[i0]
+            local p1 = points[i1]
+            local dx = p1.x - p0.x
+            local dy = p1.y - p0.y
+            local d2 = dx * dx + dy * dy
+            if d2 > 0.0 {
+                local invLen = rsqrtPrecise(d2)
+                dx *= invLen
+                dy *= invLen
+            }
+            *self.data.tempBuffer.get(i0) = Vec2 { x: dy, y: -dx }
+            self.data.tempBuffer.get(count + i0).x = d2
+            i0 = i1
+        }
+
+        local vtxInnerIdx = self.vtxCurrentIdx
+        local innerVtx = self.vtxWrite
+        self.vtxWrite += count
+        self.vtxCurrentIdx += count as u32
+
+        // The last outer vertex, not known yet: patched below.
+        local prevOuterIdx: u32 = 0
+        local bevelCount: usize = 0
+        i0 = count - 1
+        for i1 in 0..count {
+            local p1 = points[i1]
+            local n0 = *self.data.tempBuffer.get(i0)
+            local n1 = *self.data.tempBuffer.get(i1)
+
+            local cosTheta = n0.x * n1.x + n0.y * n1.y
+            local miterScale = minF(1000.0, 1.0 / (1.0 + maxF(POLYLINE_MITER_ANGLE_LIMIT, cosTheta)))
+            local offsetX: f32 = 0.0
+            local offsetY: f32 = 0.0
+            local bevel = false
+            if mitersOnly {
+                offsetX = (n0.x + n1.x) * miterScale * halfAa
+                offsetY = (n0.y + n1.y) * miterScale * halfAa
+            } else {
+                offsetX = (n0.x + n1.x) * miterScale
+                offsetY = (n0.y + n1.y) * miterScale
+                local distanceSqr = offsetX * offsetX + offsetY * offsetY
+                bevel = distanceSqr > miterLimitSqr
+                if bevel {
+                    // Keep the inner bevel inside the polygon.
+                    local limitSqr = maxF(self.data.tempBuffer.get(count + i0).x, self.data.tempBuffer.get(count + i1).x)
+                    local refDistSqr = distanceSqr * (halfAa * halfAa)
+                    if refDistSqr > limitSqr {
+                        local scale = sqrtF(limitSqr / refDistSqr)
+                        offsetX *= scale
+                        offsetY *= scale
+                    }
+                }
+                offsetX *= halfAa
+                offsetY *= halfAa
+            }
+
+            // Inner.
+            *self.vtxBuffer.get(innerVtx) = DrawVert {
+                pos: Vec2 { x: p1.x - offsetX, y: p1.y - offsetY }, uv: uv, col: col }
+            innerVtx += 1
+
+            local prevInnerIdx = vtxInnerIdx + i0 as u32
+            local innerIdx = vtxInnerIdx + i1 as u32
+            local outerIdx = self.vtxCurrentIdx
+
+            // Outer.
+            if bevel && bevelCount < POLYLINE_CONVEX_POLY_MAX_BEVELS {
+                bevelCount += 1
+                self.writeVtx(p1.x + n0.x * halfAa, p1.y + n0.y * halfAa, uv, colTrans)
+                self.writeVtx(p1.x + n1.x * halfAa, p1.y + n1.y * halfAa, uv, colTrans)
+                self.writeTri(prevOuterIdx, outerIdx, innerIdx)
+                self.writeTri(prevOuterIdx, innerIdx, prevInnerIdx)
+                self.writeTri(outerIdx, outerIdx + 1, innerIdx)
+                outerIdx += 1
+            } else {
+                self.writeVtx(p1.x + offsetX, p1.y + offsetY, uv, colTrans)
+                self.writeTri(prevOuterIdx, outerIdx, innerIdx)
+                self.writeTri(prevOuterIdx, innerIdx, prevInnerIdx)
+            }
+            prevOuterIdx = outerIdx
+            i0 = i1
+        }
+
+        // Close the first segment.
+        *self.idxBuffer.get(startIdx) = prevOuterIdx as u16
+        *self.idxBuffer.get(startIdx + 3) = prevOuterIdx as u16
+
+        // The fill.
+        for i in 2..count {
+            self.writeTri(vtxInnerIdx, vtxInnerIdx + i as u32 - 1, vtxInnerIdx + i as u32)
+        }
+
+        local idxUsed = self.idxWrite - startIdx
+        local vtxUsed = self.vtxWrite - startVtx
+        if idxUsed < idxCount || vtxUsed < vtxCount { self.primUnreserve(idxCount - idxUsed, vtxCount - vtxUsed) }
+    }
+}
+
+fn sameRect(a: Vec4, b: Vec4) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
+
+/// ImAlphaMultiply, for `mul` from 0 to less than 1.
+fn alphaMultiply(col: u32, mul: f32) -> u32 {
+    local a = (col & COL32_A_MASK) >> 24
+    a = (a as f32 * mul) as u32
+    return (col & ~COL32_A_MASK) | (a << 24)
+}

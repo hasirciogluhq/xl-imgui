@@ -16,3 +16,5 @@ jobs:
       run: |
         xl check src/index.xl
         xl test
+        # The same vertices as Dear ImGui; test/parity/run.sh makes draw.golden from the C++ library.
+        xl run test/parity/draw.xl | diff test/parity/draw.golden -

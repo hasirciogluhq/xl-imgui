@@ -1,0 +1,102 @@
+// The part of ImGuiIO a backend needs: the display, the time and the mouse events.
+//
+// Temporary: imgui.cpp keeps the event queue in ImGuiContext and drains it in NewFrame (UpdateInputEvents). There is no
+// context yet, so the queue lives here and `updateInputEvents` applies it. The context replaces both.
+
+from "std" import Vec
+from "types" import Vec2, floorF
+
+/// -FLT_MAX: the mouse position when there is no mouse.
+export const NO_MOUSE: f32 = -340282346638528859811704183484516925440.0
+
+enum InputEvent {
+    MousePos(f32, f32)
+    MouseButton(i32, bool)
+    MouseWheel(f32, f32)
+    Focus(bool)
+}
+
+export class IO {
+    displaySize: Vec2
+    displayFramebufferScale: Vec2
+    deltaTime: f32
+    mousePos: Vec2
+    mouseDown: [bool; 5]
+    mouseWheel: f32
+    mouseWheelH: f32
+    appFocusLost: bool
+    events: Vec<InputEvent>
+
+    fn init(self) {
+        self.displaySize = Vec2 { x: -1.0, y: -1.0 }
+        self.displayFramebufferScale = Vec2 { x: 1.0, y: 1.0 }
+        self.deltaTime = 1.0 / 60.0
+        self.mousePos = Vec2 { x: NO_MOUSE, y: NO_MOUSE }
+        self.mouseDown = [false; 5]
+        self.mouseWheel = 0.0
+        self.mouseWheelH = 0.0
+        self.appFocusLost = false
+    }
+
+    fn addMousePosEvent(self, x: f32, y: f32) {
+        local px = x > NO_MOUSE ? floorF(x) : x
+        local py = y > NO_MOUSE ? floorF(y) : y
+        self.events.push(InputEvent.MousePos(px, py))
+    }
+
+    /// Buttons are 0 left, 1 right, 2 middle, 3 and 4 the side buttons.
+    fn addMouseButtonEvent(self, button: i32, down: bool) {
+        if button < 0 || button >= 5 { return }
+        self.events.push(InputEvent.MouseButton(button, down))
+    }
+
+    fn addMouseWheelEvent(self, x: f32, y: f32) {
+        if x == 0.0 && y == 0.0 { return }
+        self.events.push(InputEvent.MouseWheel(x, y))
+    }
+
+    fn addFocusEvent(self, focused: bool) { self.events.push(InputEvent.Focus(focused)) }
+
+    /// Applies the queued events, at most one change of each button, so that a click shorter than a frame is seen.
+    /// The rest stays for the next frame.
+    fn updateInputEvents(self) {
+        self.mouseWheel = 0.0
+        self.mouseWheelH = 0.0
+        local changed: [bool; 5] = [false; 5]
+        local used: usize = 0
+        while used < self.events.length() {
+            switch *self.events.get(used) {
+                case InputEvent.MousePos(x, y) { self.mousePos = Vec2 { x: x, y: y } }
+                case InputEvent.MouseButton(button, down) {
+                    local b = button as usize
+                    if self.mouseDown[b] != down {
+                        if changed[b] { break }
+                        changed[b] = true
+                        self.mouseDown[b] = down
+                    }
+                }
+                case InputEvent.MouseWheel(x, y) {
+                    self.mouseWheelH += x
+                    self.mouseWheel += y
+                }
+                case InputEvent.Focus(focused) { self.appFocusLost = !focused }
+            }
+            used += 1
+        }
+        for _ in 0..used { self.events.remove(0) }
+    }
+}
+
+#if test
+from "std" import assert
+
+@test fn clickShorterThanAFrameTakesTwoFrames() {
+    local io = IO()
+    io.addMouseButtonEvent(0, true)
+    io.addMouseButtonEvent(0, false)
+    io.updateInputEvents()
+    assert!(io.mouseDown[0])
+    io.updateInputEvents()
+    assert!(!io.mouseDown[0])
+}
+#endif

@@ -1,0 +1,54 @@
+// The scene of draw.cpp, drawn by this library. The output of both must be the same, byte for byte.
+
+from "std" import println, String
+from "../../src" import DrawList, DrawListSharedData, vec2, col32, DRAW_AA_FILL
+
+/// The bits of a float as eight hex digits.
+fn bits(f: f32) -> String {
+    local copy = f
+    local u = *(&copy as *void as *u32)
+    local out = String()
+    for i in 0..8 {
+        local digit = ((u >> (28 - 4 * i as u32)) & 15) as u8
+        out.push(digit < 10 ? b'0' + digit : b'a' + digit - 10)
+    }
+    return out
+}
+
+@entry fn main() -> i32 {
+    local shared = new DrawListSharedData()
+    defer delete shared
+    local list = new DrawList(shared)
+    defer delete list
+    list.resetForNewFrame()
+
+    list.pushClipRect(vec2(0.0, 0.0), vec2(640.0, 400.0))
+    list.addRectFilled(vec2(40.0, 40.0), vec2(360.0, 260.0), col32(36, 36, 44, 255))
+    list.addRectFilledMultiColor(vec2(40.0, 40.0), vec2(360.0, 64.0), col32(41, 74, 122, 255),
+        col32(66, 150, 250, 255), col32(66, 150, 250, 255), col32(41, 74, 122, 255))
+    list.addRectFilled(vec2(60.25, 90.5), vec2(220.75, 130.1), col32(66, 150, 250, 200))
+    list.addRectFilled(vec2(10.0, 10.0), vec2(10.5, 30.0), col32(255, 255, 255, 255))
+    list.addTriangleFilled(vec2(430.5, 60.5), vec2(560.5, 230.5), vec2(400.5, 200.5), col32(150, 100, 230, 255))
+    list.addTriangleFilled(vec2(0.0, 0.0), vec2(300.0, 1.0), vec2(0.0, 2.0), col32(1, 2, 3, 255))
+    list.pushClipRect(vec2(60.0, 210.0), vec2(200.0, 245.0), true)
+    list.addRectFilled(vec2(40.0, 200.0), vec2(330.0, 300.0), col32(230, 90, 150, 255))
+    list.popClipRect()
+    list.addRectFilled(vec2(1.0, 1.0), vec2(5.0, 5.0), col32(9, 9, 9, 0))
+    list.flags &= ~DRAW_AA_FILL
+    list.addTriangleFilled(vec2(1.5, 2.5), vec2(30.0, 3.0), vec2(4.0, 40.0), col32(4, 5, 6, 255))
+    list.popUnusedDrawCmd()
+
+    for i in 0..list.cmdBuffer.length() {
+        local c = list.cmdBuffer.get(i)
+        println("cmd {} {} {} {} {} {} {}", bits(c.clipRect.x), bits(c.clipRect.y), bits(c.clipRect.z),
+            bits(c.clipRect.w), c.vtxOffset, c.idxOffset, c.elemCount)
+    }
+    for i in 0..list.vtxBuffer.length() {
+        local v = list.vtxBuffer.get(i)
+        local col = v.col
+        println("vtx {} {} {} {} {}", bits(v.pos.x), bits(v.pos.y), bits(v.uv.x), bits(v.uv.y),
+            bits(*(&col as *void as *f32)))
+    }
+    for i in 0..list.idxBuffer.length() { println("idx {}", *list.idxBuffer.get(i)) }
+    return 0
+}
