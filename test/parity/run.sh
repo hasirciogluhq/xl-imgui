@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compares this library with Dear ImGui (imgui/) on the same scenes. Needs a C++ compiler.
-# draw.golden is the output of the C++ side; CI compares the xlang side with it.
+# A .golden file is the output of the C++ side; CI compares the xlang side with it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
@@ -12,3 +12,9 @@ ${CXX:-c++} -std=c++17 -O0 -ffp-contract=off -DIMGUI_DISABLE_SSE -Iimgui test/pa
 xl run test/parity/draw.xl >"$work/draw.txt"
 diff test/parity/draw.golden "$work/draw.txt"
 echo "same: $(wc -l <test/parity/draw.golden | tr -d ' ') lines"
+
+${CXX:-c++} -std=c++17 -O0 -ffp-contract=off -DIMGUI_DISABLE_SSE -Iimgui test/parity/rectpack.cpp -o "$work/rectpack"
+"$work/rectpack" >test/parity/rectpack.golden
+xl run test/parity/rectpack.xl >"$work/rectpack.txt"
+diff test/parity/rectpack.golden "$work/rectpack.txt"
+echo "same: $(wc -l <test/parity/rectpack.golden | tr -d ' ') lines"

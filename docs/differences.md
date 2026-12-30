@@ -31,6 +31,12 @@ xlang has modules, so the prefixes are dropped: `ImVec2` is `Vec2`, `ImDrawList`
 - `sqrtF` uses `std/math` `sqrt`, a Newton iteration in `f64`. It matched on the tested input, but it is not proven to
   round like `sqrtf`, and it is slow.
 
+## Rectangle packing (`src/stb/rectpack.xl`)
+
+- `stbrp_setup_heuristic` is not ported, as ImGui does not call it.
+- Pointer and count pairs are slices, and `packRects` returns `bool`.
+- As in C, a `Context` points into itself and into its nodes: neither may move while in use.
+
 ## xl-window backend (`src/backends/xlwindow`)
 
 - No keyboard, text input, IME, cursor shapes, clipboard or gamepads.

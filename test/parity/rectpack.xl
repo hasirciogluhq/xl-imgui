@@ -1,0 +1,180 @@
+// The scenarios of rectpack.cpp, packed by this library. The output of both must be the same, byte for byte.
+
+from "std" import print, println, Vec
+from "../../src/stb/rectpack" import Context, Node, Rect, initTarget, packRects, setupAllowOutOfMem,
+    HEURISTIC_SKYLINE_BL_SORT_HEIGHT, HEURISTIC_SKYLINE_BF_SORT_HEIGHT
+
+global seed: u32 = 1
+
+fn rnd(n: i32) -> i32 {
+    seed = seed * 1664525 + 1013904223
+    return ((seed >> 16) % n as u32) as i32
+}
+
+fn rect(id: i32, w: i32, h: i32) -> Rect {
+    return Rect { id: id, w: w, h: h, x: 0, y: 0, wasPacked: 0 }
+}
+
+class Target {
+    context: Context
+    nodes: Vec<Node>
+
+    fn init(self, width: i32, height: i32, numNodes: i32) {
+        self.nodes = Vec<Node>()
+        for i in 0..numNodes { self.nodes.push(Node {}) }
+        self.reset(width, height)
+    }
+
+    fn reset(self, width: i32, height: i32) {
+        initTarget(&self.context, width, height, self.nodes.asMutSlice())
+    }
+
+    /// The return value, the rects, the skyline and the number of free nodes.
+    fn pack(self, rects: *Vec<Rect>) {
+        local all = packRects(&self.context, rects.asMutSlice())
+        println("pack {} align {}", all ? 1 : 0, self.context.align)
+        for r in rects {
+            println("r {} {} {} {} {} {}", r.id, r.w, r.h, r.x, r.y, r.wasPacked)
+        }
+        print("sky")
+        local n = self.context.activeHead
+        while n != nil {
+            print(" {},{}", n.x, n.y)
+            n = n.next
+        }
+        local freeCount: i32 = 0
+        n = self.context.freeHead
+        while n != nil {
+            freeCount++
+            n = n.next
+        }
+        println(" free {}", freeCount)
+    }
+
+    fn one(self, id: i32, w: i32, h: i32) {
+        local rects = Vec<Rect>()
+        rects.push(rect(id, w, h))
+        self.pack(&rects)
+    }
+}
+
+fn randomRects(count: i32, maxW: i32, maxH: i32) -> Vec<Rect> {
+    local rects = Vec<Rect>()
+    for i in 0..count {
+        local w = 1 + rnd(maxW)
+        local h = 1 + rnd(maxH)
+        rects.push(rect(i, w, h))
+    }
+    return rects
+}
+
+fn equalRects(count: i32, w: i32, h: i32) -> Vec<Rect> {
+    local rects = Vec<Rect>()
+    for i in 0..count { rects.push(rect(i, w, h)) }
+    return rects
+}
+
+fn scenarios(heuristic: i32) {
+    println("heuristic {}", heuristic)
+    seed = 1
+
+    println("batch")
+    local a = new Target(256, 256, 128)
+    defer delete a
+    a.context.heuristic = heuristic
+    local rects = randomRects(60, 40, 40)
+    a.pack(&rects)
+    rects = randomRects(40, 30, 50)
+    a.pack(&rects)
+
+    println("one by one")
+    local b = new Target(128, 128, 64)
+    defer delete b
+    b.context.heuristic = heuristic
+    for i in 0..80 {
+        local w = 1 + rnd(24)
+        local h = 1 + rnd(24)
+        b.one(i, w, h)
+    }
+
+    println("equal")
+    local c = new Target(100, 100, 100)
+    defer delete c
+    c.context.heuristic = heuristic
+    rects = equalRects(40, 17, 13)
+    c.pack(&rects)
+    rects = equalRects(12, 8, 8)
+    c.pack(&rects)
+
+    println("does not fit")
+    local d = new Target(64, 64, 64)
+    defer delete d
+    d.context.heuristic = heuristic
+    rects.clear()
+    rects.push(rect(0, 65, 1))
+    rects.push(rect(1, 1, 65))
+    rects.push(rect(2, 64, 40))
+    rects.push(rect(3, 40, 30))
+    rects.push(rect(4, 64, 24))
+    rects.push(rect(5, 1, 1))
+    d.pack(&rects)
+    d.one(6, 1, 1)
+
+    println("zero sizes")
+    local e = new Target(32, 32, 16)
+    defer delete e
+    e.context.heuristic = heuristic
+    local sizes: [[i32; 2]; 7] = [[0, 0], [0, 5], [5, 0], [6, 6], [0, 99], [99, 0], [33, 33]]
+    rects.clear()
+    for i in 0..sizes.len {
+        rects.push(Rect { id: i as i32, w: sizes[i][0], h: sizes[i][1], x: 7, y: 7, wasPacked: 7 })
+    }
+    e.pack(&rects)
+    rects.clear()
+    e.pack(&rects)
+
+    println("quantized")
+    local f = new Target(200, 100, 7)
+    defer delete f
+    f.context.heuristic = heuristic
+    rects = randomRects(30, 45, 20)
+    f.pack(&rects)
+
+    println("out of nodes")
+    local g = new Target(200, 100, 3)
+    defer delete g
+    g.context.heuristic = heuristic
+    setupAllowOutOfMem(&g.context, true)
+    for i in 0..12 { g.one(i, 9 + i, 40 - i * 3) }
+    setupAllowOutOfMem(&g.context, false)
+    g.one(12, 5, 5)
+
+    println("init again")
+    g.reset(50, 50)
+    rects = randomRects(20, 20, 20)
+    g.pack(&rects)
+
+    println("random")
+    for round in 0..40 {
+        local width = 16 + rnd(300)
+        local height = 16 + rnd(300)
+        local numNodes = 1 + rnd(width)
+        println("target {} {} {}", width, height, numNodes)
+        local t = new Target(width, height, numNodes)
+        defer delete t
+        t.context.heuristic = heuristic
+        if rnd(3) == 0 { setupAllowOutOfMem(&t.context, true) }
+        for call in 0..3 {
+            local count = 1 + rnd(12)
+            local maxW = 1 + rnd(width / 2)
+            local maxH = 1 + rnd(height / 2)
+            rects = randomRects(count, maxW, maxH)
+            t.pack(&rects)
+        }
+    }
+}
+
+@entry fn main() -> i32 {
+    for heuristic in HEURISTIC_SKYLINE_BL_SORT_HEIGHT..=HEURISTIC_SKYLINE_BF_SORT_HEIGHT { scenarios(heuristic) }
+    return 0
+}

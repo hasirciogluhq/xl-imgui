@@ -11,6 +11,8 @@ Seen with compiler v1.0.0-rc.32 and stdlib v2.3.4.
 - C interop: `declare fn`, `@library("name")`, `@repr(c)`, `export(c)`, `fn(c)(...)`.
 - `std/time` has no monotonic clock; on macOS use `clock_gettime_nsec_np(8)`.
 - No SIMD vector types were found in the stdlib.
+- `std/collections/sort` has `sortUnstableSlice<T>(slice, cmp)`; `cmp` takes two `*T` and returns `i32`.
+- `#if debug` can stand inside a function body.
 
 ## xl-window
 

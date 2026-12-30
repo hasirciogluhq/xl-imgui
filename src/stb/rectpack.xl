@@ -1,0 +1,332 @@
+// stb_rect_pack of imstb_rectpack.h (Sean Barrett; the copy of Dear ImGui), Skyline Bottom-Left packing. The functions
+// keep the order and the arithmetic of the original, because the parity test compares their output. `stbrp_` and
+// `stbrp__` are dropped. Not ported: stbrp_setup_heuristic, which Dear ImGui does not call.
+//
+// A Context points into itself and into the nodes: neither may move between `initTarget` and the last `packRects`.
+
+from "std" import assert
+from "std/collections/sort" import sortUnstableSlice
+
+/// stbrp_coord.
+export type Coord = i32
+
+/// STBRP__MAXVAL: the maximum supported coordinate value.
+export const MAXVAL: Coord = 0x7fffffff
+
+/// stbrp_rect.
+export struct Rect {
+    /// Reserved for the caller.
+    id: i32
+    w: Coord
+    h: Coord
+    x: Coord
+    y: Coord
+    /// Non-zero if the packing is valid.
+    wasPacked: i32
+}
+
+export const HEURISTIC_SKYLINE_DEFAULT: i32 = 0
+export const HEURISTIC_SKYLINE_BL_SORT_HEIGHT: i32 = HEURISTIC_SKYLINE_DEFAULT
+export const HEURISTIC_SKYLINE_BF_SORT_HEIGHT: i32 = 1
+
+/// stbrp_node.
+export struct Node {
+    x: Coord
+    y: Coord
+    next: *Node
+}
+
+/// stbrp_context.
+export struct Context {
+    width: i32
+    height: i32
+    align: i32
+    initMode: i32
+    heuristic: i32
+    numNodes: i32
+    activeHead: *Node
+    freeHead: *Node
+    /// Two extra nodes, so that the optimal count of user nodes is `width`, not `width + 2`.
+    extra: [Node; 2]
+}
+
+const INIT_SKYLINE: i32 = 1
+
+/// stbrp_setup_allow_out_of_mem.
+export fn setupAllowOutOfMem(context: *Context, allowOutOfMem: bool) {
+    if allowOutOfMem {
+        // No quantizing: better packing, but it may run out of nodes.
+        context.align = 1
+    } else {
+        // Quantize the widths so that the nodes are always enough: align = ceil(width / numNodes).
+        context.align = (context.width + context.numNodes - 1) / context.numNodes
+    }
+}
+
+/// stbrp_init_target: packs into `width` by `height` from now on. `nodes` must not be empty. With fewer nodes than
+/// `width`, widths are rounded up to multiples of a small number.
+export fn initTarget(context: *Context, width: i32, height: i32, nodes: []mut Node) {
+    local numNodes = nodes.len as i32
+    local i: i32 = 0
+    while i < numNodes - 1 {
+        nodes[i as usize].next = &nodes[i as usize + 1]
+        i++
+    }
+    nodes[i as usize].next = nil
+    context.initMode = INIT_SKYLINE
+    context.heuristic = HEURISTIC_SKYLINE_DEFAULT
+    context.freeHead = &nodes[0]
+    context.activeHead = &context.extra[0]
+    context.width = width
+    context.height = height
+    context.numNodes = numNodes
+    setupAllowOutOfMem(context, false)
+
+    // Node 0 is the full width, node 1 is the sentinel.
+    context.extra[0].x = 0
+    context.extra[0].y = 0
+    context.extra[0].next = &context.extra[1]
+    context.extra[1].x = width
+    context.extra[1].y = 1 << 30
+    context.extra[1].next = nil
+}
+
+/// The minimum y of a rectangle of `width` that starts at `x0`, and the area wasted below it.
+fn skylineFindMinY(first: *Node, x0: i32, width: i32, pwaste: *i32) -> i32 {
+    local node = first
+    local x1 = x0 + width
+
+    assert!(first.x <= x0)
+    assert!(node.next.x > x0)
+    assert!(node.x <= x0)
+
+    local minY: i32 = 0
+    local wasteArea: i32 = 0
+    local visitedWidth: i32 = 0
+    while node.x < x1 {
+        if node.y > minY {
+            // Raise minY: more waste for everything visited so far.
+            wasteArea += visitedWidth * (node.y - minY)
+            minY = node.y
+            // The first time through, visitedWidth might be reduced.
+            if node.x < x0 {
+                visitedWidth += node.next.x - x0
+            } else {
+                visitedWidth += node.next.x - node.x
+            }
+        } else {
+            local underWidth = node.next.x - node.x
+            if underWidth + visitedWidth > width { underWidth = width - visitedWidth }
+            wasteArea += underWidth * (minY - node.y)
+            visitedWidth += underWidth
+        }
+        node = node.next
+    }
+
+    *pwaste = wasteArea
+    return minY
+}
+
+/// stbrp__findresult. A nil `prevLink` means that the rectangle does not fit.
+struct FindResult {
+    x: i32
+    y: i32
+    prevLink: **Node
+}
+
+fn skylineFindBestPos(c: *Context, width: i32, height: i32) -> FindResult {
+    local bestWaste: i32 = 1 << 30
+    local bestX: i32 = 0
+    local bestY: i32 = 1 << 30
+    local best: **Node = nil
+
+    // Align to a multiple of c.align.
+    width = width + c.align - 1
+    width -= width % c.align
+    assert!(width % c.align == 0)
+
+    // If it cannot possibly fit, bail immediately.
+    if width > c.width || height > c.height {
+        return FindResult { x: 0, y: 0, prevLink: nil }
+    }
+
+    local node = c.activeHead
+    local prev = &c.activeHead
+    while node.x + width <= c.width {
+        local waste: i32 = 0
+        local y = skylineFindMinY(node, node.x, width, &waste)
+        if c.heuristic == HEURISTIC_SKYLINE_BL_SORT_HEIGHT {
+            // Bottom left.
+            if y < bestY {
+                bestY = y
+                best = prev
+            }
+        } else {
+            // Best fit: only usable if it fits vertically.
+            if y + height <= c.height {
+                if y < bestY || (y == bestY && waste < bestWaste) {
+                    bestY = y
+                    bestWaste = waste
+                    best = prev
+                }
+            }
+        }
+        prev = &node.next
+        node = node.next
+    }
+
+    bestX = best == nil ? 0 : (*best).x
+
+    // Best fit also tries to align the right edge to each node position. Bottom left always chooses left-aligned.
+    if c.heuristic == HEURISTIC_SKYLINE_BF_SORT_HEIGHT {
+        local tail = c.activeHead
+        node = c.activeHead
+        prev = &c.activeHead
+        // Find the first node that is admissible.
+        while tail.x < width { tail = tail.next }
+        while tail != nil {
+            local xpos = tail.x - width
+            local waste: i32 = 0
+            assert!(xpos >= 0)
+            // Find the left position that matches this.
+            while node.next.x <= xpos {
+                prev = &node.next
+                node = node.next
+            }
+            assert!(node.next.x > xpos && node.x <= xpos)
+            local y = skylineFindMinY(node, xpos, width, &waste)
+            if y + height <= c.height {
+                if y <= bestY {
+                    if y < bestY || waste < bestWaste || (waste == bestWaste && xpos < bestX) {
+                        bestX = xpos
+                        bestY = y
+                        bestWaste = waste
+                        best = prev
+                    }
+                }
+            }
+            tail = tail.next
+        }
+    }
+
+    return FindResult { x: bestX, y: bestY, prevLink: best }
+}
+
+fn skylinePackRectangle(context: *Context, width: i32, height: i32) -> FindResult {
+    // Find the best position according to the heuristic.
+    local res = skylineFindBestPos(context, width, height)
+
+    // Bail if it failed, if the best node does not fit (not always checked above), or if out of nodes.
+    if res.prevLink == nil || res.y + height > context.height || context.freeHead == nil {
+        res.prevLink = nil
+        return res
+    }
+
+    // On success, create a new node.
+    local node = context.freeHead
+    node.x = res.x
+    node.y = res.y + height
+
+    context.freeHead = node.next
+
+    // Insert the new node at the right starting point, and let `cur` point to the remaining nodes.
+    local cur = *res.prevLink
+    if cur.x < res.x {
+        // Preserve the existing one, so start testing with the next one.
+        local next = cur.next
+        cur.next = node
+        cur = next
+    } else {
+        *res.prevLink = node
+    }
+
+    // Free the nodes from `cur` on, until one that should not be freed.
+    while cur.next != nil && cur.next.x <= res.x + width {
+        local next = cur.next
+        cur.next = context.freeHead
+        context.freeHead = cur
+        cur = next
+    }
+
+    // Stitch the list back in.
+    node.next = cur
+
+    if cur.x < res.x + width { cur.x = res.x + width }
+
+#if debug
+    cur = context.activeHead
+    while cur.x < context.width {
+        assert!(cur.x < cur.next.x)
+        cur = cur.next
+    }
+    assert!(cur.next == nil)
+
+    local count: i32 = 0
+    cur = context.activeHead
+    while cur != nil {
+        cur = cur.next
+        count++
+    }
+    cur = context.freeHead
+    while cur != nil {
+        cur = cur.next
+        count++
+    }
+    assert!(count == context.numNodes + 2)
+#endif
+
+    return res
+}
+
+// A total order, because `wasPacked` holds the index of the rectangle while it sorts: any sort gives the same result.
+fn rectHeightCompare(p: *Rect, q: *Rect) -> i32 {
+    if p.h > q.h { return -1 }
+    if p.h < q.h { return 1 }
+    if p.w > q.w { return -1 }
+    if p.w < q.w { return 1 }
+    return p.wasPacked < q.wasPacked ? -1 : (p.wasPacked > q.wasPacked ? 1 : 0)
+}
+
+fn rectOriginalOrder(p: *Rect, q: *Rect) -> i32 {
+    return p.wasPacked < q.wasPacked ? -1 : (p.wasPacked > q.wasPacked ? 1 : 0)
+}
+
+/// stbrp_pack_rects: sets `x`, `y` and `wasPacked` of every rectangle; one that does not fit gets `MAXVAL` as `x` and
+/// `y`. True when all were packed. Call it again to pack more into the same target.
+export fn packRects(context: *Context, rects: []mut Rect) -> bool {
+    local allRectsPacked = true
+
+    // `wasPacked` is used here to sort and to restore the order.
+    for i in 0..rects.len { rects[i].wasPacked = i as i32 }
+
+    // Sort according to the heuristic.
+    sortUnstableSlice<Rect>(rects, rectHeightCompare)
+
+    for i in 0..rects.len {
+        if rects[i].w == 0 || rects[i].h == 0 {
+            // An empty rectangle needs no space.
+            rects[i].x = 0
+            rects[i].y = 0
+        } else {
+            local fr = skylinePackRectangle(context, rects[i].w, rects[i].h)
+            if fr.prevLink != nil {
+                rects[i].x = fr.x
+                rects[i].y = fr.y
+            } else {
+                rects[i].x = MAXVAL
+                rects[i].y = MAXVAL
+            }
+        }
+    }
+
+    // Unsort.
+    sortUnstableSlice<Rect>(rects, rectOriginalOrder)
+
+    // Set the wasPacked flags and the status.
+    for i in 0..rects.len {
+        rects[i].wasPacked = rects[i].x == MAXVAL && rects[i].y == MAXVAL ? 0 : 1
+        if rects[i].wasPacked == 0 { allRectsPacked = false }
+    }
+
+    return allRectsPacked
+}
