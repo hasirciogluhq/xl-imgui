@@ -1,0 +1,29 @@
+// The renderer part of ImGuiPlatformIO.
+
+from "std" import Vec
+from "../draw/list" import DrawCallback
+from "../draw/texture" import TextureData
+
+export class PlatformIO {
+    /// 0 when not known.
+    rendererTextureMaxWidth: i32
+    rendererTextureMaxHeight: i32
+    rendererRenderState: *void
+    /// The standard callbacks of the renderer: it sets them, and `DrawList.addCallback` takes them.
+    drawCallbackResetRenderState: DrawCallback
+    drawCallbackSetSamplerLinear: DrawCallback
+    drawCallbackSetSamplerNearest: DrawCallback
+    /// Every texture that may have a request for the renderer. Not owned.
+    textures: Vec<*TextureData>
+
+    fn init(self) { }
+
+    fn clearRendererHandlers(self) {
+        self.rendererTextureMaxWidth = 0
+        self.rendererTextureMaxHeight = 0
+        self.rendererRenderState = nil
+        self.drawCallbackResetRenderState = nil
+        self.drawCallbackSetSamplerLinear = nil
+        self.drawCallbackSetSamplerNearest = nil
+    }
+}

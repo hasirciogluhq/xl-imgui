@@ -1,7 +1,8 @@
 // The scene of draw.cpp, drawn by this library. The output of both must be the same, byte for byte.
 
 from "std" import println, String
-from "../../src" import DrawList, DrawListSharedData, vec2, col32, DRAW_AA_FILL
+from "../../src" import DrawList, DrawCmd, DrawListSharedData, vec2, col32, userTexture, texIdOf,
+    DRAW_AA_FILL
 
 /// The bits of a float as eight hex digits.
 fn bits(f: f32) -> String {
@@ -14,6 +15,8 @@ fn bits(f: f32) -> String {
     }
     return out
 }
+
+fn callback(list: *DrawList, cmd: *DrawCmd) { }
 
 @entry fn main() -> i32 {
     local shared = new DrawListSharedData()
@@ -36,12 +39,27 @@ fn bits(f: f32) -> String {
     list.addRectFilled(vec2(1.0, 1.0), vec2(5.0, 5.0), col32(9, 9, 9, 0))
     list.flags &= ~DRAW_AA_FILL
     list.addTriangleFilled(vec2(1.5, 2.5), vec2(30.0, 3.0), vec2(4.0, 40.0), col32(4, 5, 6, 255))
+    // Textures and callbacks: where commands split and merge.
+    list.pushTexture(userTexture(7))
+    list.addRectFilled(vec2(2.0, 2.0), vec2(8.0, 8.0), col32(1, 1, 1, 255))
+    list.addImage(userTexture(9), vec2(10.0, 10.0), vec2(50.0, 60.0), vec2(0.0, 0.25), vec2(1.0, 0.75))
+    list.addImage(userTexture(7), vec2(1.0, 1.0), vec2(3.0, 3.0), vec2(0.0, 0.0), vec2(1.0, 1.0))
+    list.pushTexture(userTexture(8))
+    list.popTexture()
+    list.addRectFilled(vec2(2.0, 2.0), vec2(8.0, 8.0), col32(1, 1, 1, 255))
+    list.addCallback(callback)
+    list.pushClipRect(vec2(0.0, 0.0), vec2(9.0, 9.0))
+    list.popClipRect()
+    list.addRectFilled(vec2(2.0, 2.0), vec2(8.0, 8.0), col32(1, 1, 1, 255))
+    list.popTexture()
+    list.addCallback(callback)
     list.popUnusedDrawCmd()
 
     for i in 0..list.cmdBuffer.length() {
         local c = list.cmdBuffer.get(i)
-        println("cmd {} {} {} {} {} {} {}", bits(c.clipRect.x), bits(c.clipRect.y), bits(c.clipRect.z),
-            bits(c.clipRect.w), c.vtxOffset, c.idxOffset, c.elemCount)
+        println("cmd {} {} {} {} {} {} {} {} {}", bits(c.clipRect.x), bits(c.clipRect.y), bits(c.clipRect.z),
+            bits(c.clipRect.w), c.vtxOffset, c.idxOffset, c.elemCount, texIdOf(c.texRef),
+            c.userCallback != nil ? 1 : 0)
     }
     for i in 0..list.vtxBuffer.length() {
         local v = list.vtxBuffer.get(i)

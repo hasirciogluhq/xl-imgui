@@ -6,6 +6,8 @@ Seen with compiler v1.0.0-rc.32 and stdlib v2.3.4.
 
 - There is no `union` (E0002).
 - A constant struct needs its type: `const X: T = T { ... }`.
+- Function pointers compare with `==` and with `nil`, and a zeroed one is `nil`.
+- `assert!(cond, "message")`, imported with `from "std" import assert`.
 - C interop: `declare fn`, `@library("name")`, `@repr(c)`, `export(c)`, `fn(c)(...)`.
 - `std/time` has no monotonic clock; on macOS use `clock_gettime_nsec_np(8)`.
 - No SIMD vector types were found in the stdlib.
@@ -26,6 +28,7 @@ Seen with compiler v1.0.0-rc.32 and stdlib v2.3.4.
 - `test/parity/run.sh` builds the C++ side from `imgui/` with `-ffp-contract=off -DIMGUI_DISABLE_SSE`, writes
   `draw.golden` and compares. CI has no `imgui/` clone and compares with the committed golden file.
 - `MTL_DEBUG_LAYER=1` turns the Metal API validation on.
+- `test/metal/renderer.xl` draws offscreen and checks pixels; run it after any change of the renderer.
 - `examples/shapes.xl --frames N` exits after N frames.
 
 ## Source sizes

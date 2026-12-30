@@ -1,25 +1,29 @@
-// The Metal renderer, from backends/imgui_impl_metal.mm: the same shader, blend state, projection, scissor and draw
-// calls.
+// The Metal renderer, from backends/imgui_impl_metal.mm, with the same shader, blend state, projection, scissor, draw
+// calls, textures, draw callbacks, pipeline cache and buffer reuse.
 //
-// Not ported yet: ImTextureData (every command samples one white texel), draw callbacks, and the pipeline cache for
-// several framebuffer formats (the format is given once). The original takes a buffer back in a completion handler;
-// here a buffer is taken back when its command buffer has the status `completed`.
+// The calls, as in the original: `init`, then each frame `newFrame` and `renderDrawData`, and `shutdown` at the end.
+// One difference: the original takes a buffer back in a completion handler; here a buffer is taken back when its command
+// buffer has the status `completed`, which needs no block and no lock.
 
 #if os != "macos"
 #error "the Metal backend is for macOS"
 #endif
 
-from "std" import println, String, Vec, Option, Result
+from "std" import assert, println, String, Vec
 from "std/mem" import memcpy
-from "../../core/types" import Vec2
-from "../../draw/list" import DrawVert, DrawList
+from "../../core/io" import IO, BACKEND_RENDERER_HAS_VTX_OFFSET, BACKEND_RENDERER_HAS_TEXTURES
+from "../../core/platform_io" import PlatformIO
+from "../../draw/list" import DrawVert, DrawList, DrawCmd
 from "../../draw/data" import DrawData
-from "api" import MTLViewport, MTLScissorRect, MTLRegion, cls, send, sel, send1, nsString, stringOf, msgP,
-    msgPP, msgPPP, msgU, msgUU, msgPU, msgPNN, msgB, msgRetU, msgViewport, msgScissor, msgReplaceRegion,
-    msgTextureDescriptor, msgDrawIndexed
+from "../../draw/texture" import TextureData, TextureStatus, TextureFormat, TEXTURE_ID_INVALID, texIdOf
+from "api" import MTLViewport, MTLScissorRect, MTLRegion, cls, send, sel, send1, nsString, stringOf, msgP, msgPP,
+    msgPPP, msgU, msgUU, msgPU, msgPNN, msgB, msgRetU, msgViewport, msgScissor, msgReplaceRegion,
+    msgTextureDescriptor, msgDrawIndexed, clock_gettime_nsec_np
 
 /// MTLCommandBufferStatusCompleted; an error status is the next number.
 const STATUS_COMPLETED: u64 = 4
+/// Metal's limit of color attachments.
+const MAX_COLOR_ATTACHMENTS: usize = 8
 
 const SHADER = """
 #include <metal_stdlib>
@@ -58,41 +62,191 @@ fragment half4 fragment_main(VertexOut in [[stage_in]],
 }
 """
 
+/// What one pipeline state depends on: the formats of the render pass.
+struct FramebufferDescriptor {
+    sampleCount: u64
+    colorFormats: [u64; 8]
+    depthFormat: u64
+    stencilFormat: u64
+}
+
+struct Pipeline {
+    descriptor: FramebufferDescriptor
+    state: *void
+}
+
 struct Buffer {
     buffer: *void
     length: usize
     /// The command buffer that reads it, retained; nil when the buffer is free.
     user: *void
-    /// The frame that used it last.
-    lastUse: u64
+    lastReuseTime: f64
 }
 
-export class Renderer {
-    device: *void
-    pipeline: *void
-    depthStencil: *void
-    sampler: *void
-    whiteTexture: *void
-    buffers: Vec<Buffer>
-    frame: u64
+// The identifiers of the standard callbacks: the render loop recognizes them and does their work itself.
+fn resetRenderState(list: *DrawList, cmd: *DrawCmd) { }
+fn setSamplerLinear(list: *DrawList, cmd: *DrawCmd) { }
+fn setSamplerNearest(list: *DrawList, cmd: *DrawCmd) { }
 
-    fn init(self, device: *void) { self.device = device }
+export class Renderer {
+    io: *IO
+    platformIo: *PlatformIO
+    device: *void
+    depthStencil: *void
+    samplerLinear: *void
+    samplerNearest: *void
+    /// Of the current frame.
+    framebuffer: FramebufferDescriptor
+    pipelines: Vec<Pipeline>
+    buffers: Vec<Buffer>
+    lastBufferPurge: f64
+    /// The encoder while `renderDrawData` runs, for the callbacks of the user.
+    renderCommandEncoder: *void
+
+    fn init(self, io: *IO, platformIo: *PlatformIO, device: *void) {
+        assert!(io.backendRendererUserData == nil, "Already initialized a renderer backend!")
+        self.io = io
+        self.platformIo = platformIo
+        self.device = send(device, "retain")
+        self.lastBufferPurge = now()
+        io.backendRendererUserData = self as *Renderer as *void
+        io.backendRendererName = "imgui_impl_metal"
+        io.backendFlags |= BACKEND_RENDERER_HAS_VTX_OFFSET | BACKEND_RENDERER_HAS_TEXTURES
+        platformIo.drawCallbackResetRenderState = resetRenderState
+        platformIo.drawCallbackSetSamplerLinear = setSamplerLinear
+        platformIo.drawCallbackSetSamplerNearest = setSamplerNearest
+    }
 
     fn drop(self) {
+        self.shutdown()
+    }
+
+    /// ImGui_ImplMetal_Shutdown. `delete` calls it too.
+    fn shutdown(self) {
+        if self.device == nil { return }
+        self.destroyDeviceObjects()
         for i in 0..self.buffers.length() {
             local b = self.buffers.get(i)
             if b.user != nil { send(b.user, "release") }
             send(b.buffer, "release")
         }
-        if self.pipeline != nil { send(self.pipeline, "release") }
-        if self.depthStencil != nil { send(self.depthStencil, "release") }
-        if self.sampler != nil { send(self.sampler, "release") }
-        if self.whiteTexture != nil { send(self.whiteTexture, "release") }
+        self.buffers.clear()
+        send(self.device, "release")
+        self.device = nil
+        self.io.backendRendererName = ""
+        self.io.backendRendererUserData = nil
+        self.io.backendFlags &= ~(BACKEND_RENDERER_HAS_VTX_OFFSET | BACKEND_RENDERER_HAS_TEXTURES)
+        self.platformIo.clearRendererHandlers()
     }
 
-    /// Makes the pipeline for a color target of `pixelFormat`, the sampler and the white texture. False with a message
-    /// on the output when Metal refuses one of them.
-    fn createDeviceObjects(self, pixelFormat: u64) -> bool {
+    /// ImGui_ImplMetal_NewFrame: `renderPass` is the descriptor the frame will be drawn with.
+    fn newFrame(self, renderPass: *void) {
+        local d = FramebufferDescriptor {}
+        local colors = send(renderPass, "colorAttachments")
+        for n in 0..MAX_COLOR_ATTACHMENTS {
+            local texture = send(msgU(colors, sel("objectAtIndexedSubscript:"), n as u64), "texture")
+            if n == 0 { d.sampleCount = msgRetU(texture, sel("sampleCount")) }
+            d.colorFormats[n] = msgRetU(texture, sel("pixelFormat"))
+        }
+        d.depthFormat = msgRetU(send(send(renderPass, "depthAttachment"), "texture"), sel("pixelFormat"))
+        d.stencilFormat = msgRetU(send(send(renderPass, "stencilAttachment"), "texture"), sel("pixelFormat"))
+        self.framebuffer = d
+        if self.depthStencil == nil { self.createDeviceObjects() }
+    }
+
+    /// The depth state and the samplers. Pipelines are made for the formats that are drawn to.
+    fn createDeviceObjects(self) -> bool {
+        local depth = send(send(cls("MTLDepthStencilDescriptor"), "alloc"), "init")
+        msgB(depth, sel("setDepthWriteEnabled:"), false)
+        msgU(depth, sel("setDepthCompareFunction:"), 7)          // always
+        self.depthStencil = send1(self.device, "newDepthStencilStateWithDescriptor:", depth)
+        send(depth, "release")
+
+        local sampler = send(send(cls("MTLSamplerDescriptor"), "alloc"), "init")
+        msgU(sampler, sel("setMinFilter:"), 1)                   // linear
+        msgU(sampler, sel("setMagFilter:"), 1)
+        msgU(sampler, sel("setMipFilter:"), 2)
+        self.samplerLinear = send1(self.device, "newSamplerStateWithDescriptor:", sampler)
+        msgU(sampler, sel("setMinFilter:"), 0)                   // nearest
+        msgU(sampler, sel("setMagFilter:"), 0)
+        msgU(sampler, sel("setMipFilter:"), 1)
+        self.samplerNearest = send1(self.device, "newSamplerStateWithDescriptor:", sampler)
+        send(sampler, "release")
+        return self.depthStencil != nil && self.samplerLinear != nil && self.samplerNearest != nil
+    }
+
+    fn destroyDeviceObjects(self) {
+        for i in 0..self.platformIo.textures.length() {
+            local texture: *TextureData = *self.platformIo.textures.get(i)
+            if texture.refCount == 1 { self.destroyTexture(texture) }
+        }
+        for i in 0..self.pipelines.length() { send(self.pipelines.get(i).state, "release") }
+        self.pipelines.clear()
+        if self.depthStencil != nil { send(self.depthStencil, "release") }
+        if self.samplerLinear != nil { send(self.samplerLinear, "release") }
+        if self.samplerNearest != nil { send(self.samplerNearest, "release") }
+        self.depthStencil = nil
+        self.samplerLinear = nil
+        self.samplerNearest = nil
+    }
+
+    /// ImGui_ImplMetal_UpdateTexture: honors the request of a texture. `renderDrawData` calls it.
+    fn updateTexture(self, tex: *TextureData) {
+        if tex.status == TextureStatus.WantCreate {
+            assert!(tex.texId == TEXTURE_ID_INVALID && tex.backendUserData == nil, "the texture exists")
+            assert!(tex.format == TextureFormat.RGBA32, "the Metal backend takes RGBA32 textures")
+            // MTLPixelFormatRGBA8Unorm = 70, shader read = 1, managed storage = 1.
+            local descriptor = msgTextureDescriptor(cls("MTLTextureDescriptor"),
+                sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 70, tex.width as u64,
+                tex.height as u64, false)
+            msgU(descriptor, sel("setUsage:"), 1)
+            msgU(descriptor, sel("setStorageMode:"), 1)
+            local texture = send1(self.device, "newTextureWithDescriptor:", descriptor)
+            if texture == nil {
+                println("imgui metal: could not create a texture of {}x{}", tex.width, tex.height)
+                return
+            }
+            msgReplaceRegion(texture, sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), MTLRegion {
+                x: 0, y: 0, z: 0, width: tex.width as u64, height: tex.height as u64, depth: 1 }, 0,
+                tex.pixelsAt(0, 0) as *void, tex.pitch() as u64)
+            tex.setTexId(texture as u64)
+            tex.setStatus(TextureStatus.OK)
+            tex.backendUserData = texture
+        } else if tex.status == TextureStatus.WantUpdates {
+            for i in 0..tex.updates.length() {
+                local r = *tex.updates.get(i)
+                msgReplaceRegion(tex.backendUserData, sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+                    MTLRegion { x: r.x as u64, y: r.y as u64, z: 0, width: r.w as u64, height: r.h as u64, depth: 1 },
+                    0, tex.pixelsAt(r.x as i32, r.y as i32) as *void, tex.pitch() as u64)
+            }
+            tex.setStatus(TextureStatus.OK)
+        } else if tex.status == TextureStatus.WantDestroy && tex.unusedFrames > 0 {
+            self.destroyTexture(tex)
+        }
+    }
+
+    fn destroyTexture(self, tex: *TextureData) {
+        if tex.backendUserData != nil {
+            // A command buffer in flight holds its own reference.
+            send(tex.backendUserData, "release")
+            tex.setTexId(TEXTURE_ID_INVALID)
+            tex.backendUserData = nil
+        }
+        tex.setStatus(TextureStatus.Destroyed)
+    }
+
+    /// The pipeline for the formats of this frame, made once.
+    fn pipelineState(self) -> *void {
+        for i in 0..self.pipelines.length() {
+            local p = self.pipelines.get(i)
+            if sameFramebuffer(&p.descriptor, &self.framebuffer) { return p.state }
+        }
+        local state = self.makePipeline()
+        if state != nil { self.pipelines.push(Pipeline { descriptor: self.framebuffer, state: state }) }
+        return state
+    }
+
+    fn makePipeline(self) -> *void {
         local error: *void = nil
         local source = String(SHADER)
         local library = msgPPP(self.device, sel("newLibraryWithSource:options:error:"), nsString(&source), nil,
@@ -118,8 +272,10 @@ export class Renderer {
         send1(descriptor, "setVertexFunction:", vertexFunction)
         send1(descriptor, "setFragmentFunction:", fragmentFunction)
         send1(descriptor, "setVertexDescriptor:", layout)
-        local color = msgU(send(descriptor, "colorAttachments"), sel("objectAtIndexedSubscript:"), 0)
-        msgU(color, sel("setPixelFormat:"), pixelFormat)
+        msgU(descriptor, sel("setRasterSampleCount:"), self.framebuffer.sampleCount)
+        local colors = send(descriptor, "colorAttachments")
+        local color = msgU(colors, sel("objectAtIndexedSubscript:"), 0)
+        msgU(color, sel("setPixelFormat:"), self.framebuffer.colorFormats[0])
         msgB(color, sel("setBlendingEnabled:"), true)
         msgU(color, sel("setRgbBlendOperation:"), 0)             // add
         msgU(color, sel("setSourceRGBBlendFactor:"), 4)          // source alpha
@@ -127,83 +283,81 @@ export class Renderer {
         msgU(color, sel("setAlphaBlendOperation:"), 0)
         msgU(color, sel("setSourceAlphaBlendFactor:"), 1)        // one
         msgU(color, sel("setDestinationAlphaBlendFactor:"), 5)
-        self.pipeline = msgPP(self.device, sel("newRenderPipelineStateWithDescriptor:error:"), descriptor,
+        // The other color attachments are left untouched.
+        for n in 1..MAX_COLOR_ATTACHMENTS {
+            local other = msgU(colors, sel("objectAtIndexedSubscript:"), n as u64)
+            msgU(other, sel("setPixelFormat:"), self.framebuffer.colorFormats[n])
+            msgU(other, sel("setWriteMask:"), 0)
+        }
+        msgU(descriptor, sel("setDepthAttachmentPixelFormat:"), self.framebuffer.depthFormat)
+        msgU(descriptor, sel("setStencilAttachmentPixelFormat:"), self.framebuffer.stencilFormat)
+
+        local state = msgPP(self.device, sel("newRenderPipelineStateWithDescriptor:error:"), descriptor,
             &error as *void)
         send(descriptor, "release")
         send(vertexFunction, "release")
         send(fragmentFunction, "release")
         send(library, "release")
-        if self.pipeline == nil { return fail("the pipeline state", error) }
-
-        local depth = send(send(cls("MTLDepthStencilDescriptor"), "alloc"), "init")
-        msgB(depth, sel("setDepthWriteEnabled:"), false)
-        msgU(depth, sel("setDepthCompareFunction:"), 7)          // always
-        self.depthStencil = send1(self.device, "newDepthStencilStateWithDescriptor:", depth)
-        send(depth, "release")
-
-        local samplerDescriptor = send(send(cls("MTLSamplerDescriptor"), "alloc"), "init")
-        msgU(samplerDescriptor, sel("setMinFilter:"), 1)         // linear
-        msgU(samplerDescriptor, sel("setMagFilter:"), 1)
-        msgU(samplerDescriptor, sel("setMipFilter:"), 2)         // linear
-        self.sampler = send1(self.device, "newSamplerStateWithDescriptor:", samplerDescriptor)
-        send(samplerDescriptor, "release")
-
-        // MTLPixelFormatRGBA8Unorm = 70, shader read = 1.
-        local textureDescriptor = msgTextureDescriptor(cls("MTLTextureDescriptor"),
-            sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 70, 1, 1, false)
-        msgU(textureDescriptor, sel("setUsage:"), 1)
-        self.whiteTexture = send1(self.device, "newTextureWithDescriptor:", textureDescriptor)
-        local white: u32 = 0xFFFFFFFF
-        msgReplaceRegion(self.whiteTexture, sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
-            MTLRegion { x: 0, y: 0, z: 0, width: 1, height: 1, depth: 1 }, 0, &white as *void, 4)
-        return self.depthStencil != nil && self.sampler != nil && self.whiteTexture != nil
+        if state == nil { return fail("the pipeline state", error) }
+        return state
     }
 
     /// A free buffer of at least `length` bytes, marked as read by `commandBuffer`.
     fn takeBuffer(self, length: usize, commandBuffer: *void) -> *void {
-        local best: usize = self.buffers.length()
+        local time = now()
         for i in 0..self.buffers.length() {
             local b = self.buffers.get(i)
             if b.user != nil && msgRetU(b.user, sel("status")) >= STATUS_COMPLETED {
                 send(b.user, "release")
                 b.user = nil
             }
+        }
+        // Once a second, drop the free buffers that nothing reused since the last time.
+        if time - self.lastBufferPurge > 1.0 {
+            local i: usize = 0
+            while i < self.buffers.length() {
+                local b = self.buffers.get(i)
+                if b.user == nil && b.lastReuseTime <= self.lastBufferPurge {
+                    send(b.buffer, "release")
+                    self.buffers.swapRemove(i)
+                } else {
+                    i += 1
+                }
+            }
+            self.lastBufferPurge = time
+        }
+
+        // The least recently used one that is large enough.
+        local best: usize = self.buffers.length()
+        for i in 0..self.buffers.length() {
+            local b = self.buffers.get(i)
             if b.user == nil && b.length >= length
-                && (best == self.buffers.length() || b.lastUse < self.buffers.get(best).lastUse) {
+                && (best == self.buffers.length() || b.lastReuseTime < self.buffers.get(best).lastReuseTime) {
                 best = i
             }
         }
         if best == self.buffers.length() {
-            // MTLResourceStorageModeShared = 0.
-            local made = msgUU(self.device, sel("newBufferWithLength:options:"), length as u64, 0)
+            // MTLResourceStorageModeShared = 0. Metal refuses a length of 0 (a frame of callbacks only).
+            local size = length == 0 ? 4 : length
+            local made = msgUU(self.device, sel("newBufferWithLength:options:"), size as u64, 0)
             if made == nil { return nil }
-            self.buffers.push(Buffer { buffer: made, length: length, user: nil, lastUse: 0 })
+            self.buffers.push(Buffer { buffer: made, length: size, user: nil, lastReuseTime: 0.0 })
         }
         local b = self.buffers.get(best)
         b.user = send(commandBuffer, "retain")
-        b.lastUse = self.frame
+        b.lastReuseTime = time
         return b.buffer
     }
 
-    /// Releases the free buffers that no frame used for a while.
-    fn purgeBuffers(self) {
-        local i: usize = 0
-        while i < self.buffers.length() {
-            local b = self.buffers.get(i)
-            if b.user == nil && b.lastUse + 120 < self.frame {
-                send(b.buffer, "release")
-                self.buffers.swapRemove(i)
-            } else {
-                i += 1
-            }
-        }
-    }
-
-    fn setupRenderState(self, data: *DrawData, encoder: *void, vertexBuffer: *void, fbWidth: i32, fbHeight: i32) {
+    fn setupRenderState(self, data: *DrawData, encoder: *void, pipeline: *void, vertexBuffer: *void,
+        vertexBufferOffset: usize) {
         msgU(encoder, sel("setCullMode:"), 0)
         send1(encoder, "setDepthStencilState:", self.depthStencil)
         msgViewport(encoder, sel("setViewport:"), MTLViewport {
-            originX: 0.0, originY: 0.0, width: fbWidth as f64, height: fbHeight as f64, znear: 0.0, zfar: 1.0 })
+            originX: 0.0, originY: 0.0,
+            width: (data.displaySize.x * data.framebufferScale.x + 0.5) as i32 as f64,
+            height: (data.displaySize.y * data.framebufferScale.y + 0.5) as i32 as f64,
+            znear: 0.0, zfar: 1.0 })
 
         local l = data.displayPos.x
         local r = data.displayPos.x + data.displaySize.x
@@ -218,9 +372,9 @@ export class Renderer {
             (r + l) / (l - r), (t + b) / (b - t), n / (f - n), 1.0,
         ]
         msgPNN(encoder, sel("setVertexBytes:length:atIndex:"), &projection[0] as *void, 64, 1)
-        send1(encoder, "setRenderPipelineState:", self.pipeline)
-        msgPU(encoder, sel("setFragmentSamplerState:atIndex:"), self.sampler, 0)
-        msgPNN(encoder, sel("setVertexBuffer:offset:atIndex:"), vertexBuffer, 0, 0)
+        send1(encoder, "setRenderPipelineState:", pipeline)
+        msgPU(encoder, sel("setFragmentSamplerState:atIndex:"), self.samplerLinear, 0)
+        msgPNN(encoder, sel("setVertexBuffer:offset:atIndex:"), vertexBuffer, vertexBufferOffset as u64, 0)
     }
 
     /// ImGui_ImplMetal_RenderDrawData: encodes the frame into `encoder`, which belongs to `commandBuffer`.
@@ -228,30 +382,53 @@ export class Renderer {
         // Nothing is drawn while minimized. A retina display has more framebuffer pixels than logical units.
         local fbWidth = (data.displaySize.x * data.framebufferScale.x + 0.5) as i32
         local fbHeight = (data.displaySize.y * data.framebufferScale.y + 0.5) as i32
-        if fbWidth <= 0 || fbHeight <= 0 || data.totalVtxCount == 0 { return }
+        if fbWidth <= 0 || fbHeight <= 0 || data.cmdLists.length() == 0 { return }
 
-        self.frame += 1
-        self.purgeBuffers()
+        if data.textures != nil {
+            for i in 0..data.textures.length() {
+                local tex: *TextureData = *data.textures.get(i)
+                if tex.status != TextureStatus.OK { self.updateTexture(tex) }
+            }
+        }
+
+        local pipeline = self.pipelineState()
+        if pipeline == nil { return }
         local vertexBuffer = self.takeBuffer(data.totalVtxCount * sizeOf(DrawVert), commandBuffer)
         local indexBuffer = self.takeBuffer(data.totalIdxCount * sizeOf(u16), commandBuffer)
         if vertexBuffer == nil || indexBuffer == nil { return }
-        self.setupRenderState(data, encoder, vertexBuffer, fbWidth, fbHeight)
+
+        self.renderCommandEncoder = encoder
+        self.setupRenderState(data, encoder, pipeline, vertexBuffer, 0)
 
         local clipOff = data.displayPos
         local clipScale = data.framebufferScale
-        local vtxBytes = send(vertexBuffer, "contents") as *u8
-        local idxBytes = send(indexBuffer, "contents") as *u8
+        local vtxBytes = send(vertexBuffer, "contents") as usize
+        local idxBytes = send(indexBuffer, "contents") as usize
         local vertexBufferOffset: usize = 0
         local indexBufferOffset: usize = 0
         for n in 0..data.cmdLists.length() {
             local list: *DrawList = *data.cmdLists.get(n)
             local vtxSize = list.vtxBuffer.length() * sizeOf(DrawVert)
             local idxSize = list.idxBuffer.length() * sizeOf(u16)
-            memcpy((vtxBytes as usize + vertexBufferOffset) as *void, list.vtxBuffer.slot(0) as *void, vtxSize)
-            memcpy((idxBytes as usize + indexBufferOffset) as *void, list.idxBuffer.slot(0) as *void, idxSize)
+            memcpy((vtxBytes + vertexBufferOffset) as *void, list.vtxBuffer.slot(0) as *void, vtxSize)
+            memcpy((idxBytes + indexBufferOffset) as *void, list.idxBuffer.slot(0) as *void, idxSize)
 
             for i in 0..list.cmdBuffer.length() {
                 local cmd = list.cmdBuffer.get(i)
+                if cmd.userCallback != nil {
+                    if cmd.userCallback == resetRenderState {
+                        self.setupRenderState(data, encoder, pipeline, vertexBuffer, vertexBufferOffset)
+                    } else if cmd.userCallback == setSamplerLinear {
+                        msgPU(encoder, sel("setFragmentSamplerState:atIndex:"), self.samplerLinear, 0)
+                    } else if cmd.userCallback == setSamplerNearest {
+                        msgPU(encoder, sel("setFragmentSamplerState:atIndex:"), self.samplerNearest, 0)
+                    } else {
+                        local callback = cmd.userCallback
+                        callback(list, cmd)
+                    }
+                    continue
+                }
+
                 // The clip rectangle in framebuffer pixels, clamped: Metal refuses a scissor outside the target.
                 local minX = (cmd.clipRect.x - clipOff.x) * clipScale.x
                 local minY = (cmd.clipRect.y - clipOff.y) * clipScale.y
@@ -265,7 +442,11 @@ export class Renderer {
                 msgScissor(encoder, sel("setScissorRect:"), MTLScissorRect {
                     x: minX as u64, y: minY as u64,
                     width: maxX as u64 - minX as u64, height: maxY as u64 - minY as u64 })
-                msgPU(encoder, sel("setFragmentTexture:atIndex:"), self.whiteTexture, 0)
+
+                local texId = texIdOf(cmd.texRef)
+                if texId != TEXTURE_ID_INVALID {
+                    msgPU(encoder, sel("setFragmentTexture:atIndex:"), texId as usize as *void, 0)
+                }
                 msgUU(encoder, sel("setVertexBufferOffset:atIndex:"),
                     (vertexBufferOffset + cmd.vtxOffset as usize * sizeOf(DrawVert)) as u64, 0)
                 // MTLPrimitiveTypeTriangle = 3, MTLIndexTypeUInt16 = 0.
@@ -277,7 +458,18 @@ export class Renderer {
             vertexBufferOffset += vtxSize
             indexBufferOffset += idxSize
         }
+        self.renderCommandEncoder = nil
     }
+}
+
+/// CLOCK_UPTIME_RAW = 8, in seconds.
+fn now() -> f64 { return clock_gettime_nsec_np(8) as f64 / 1.0e9 }
+
+fn sameFramebuffer(a: *FramebufferDescriptor, b: *FramebufferDescriptor) -> bool {
+    for n in 0..MAX_COLOR_ATTACHMENTS {
+        if a.colorFormats[n] != b.colorFormats[n] { return false }
+    }
+    return a.sampleCount == b.sampleCount && a.depthFormat == b.depthFormat && a.stencilFormat == b.stencilFormat
 }
 
 fn setAttribute(attributes: *void, index: u64, format: u64, offset: usize) {
@@ -287,8 +479,8 @@ fn setAttribute(attributes: *void, index: u64, format: u64, offset: usize) {
     msgU(a, sel("setBufferIndex:"), 0)
 }
 
-fn fail(what: str, error: *void) -> bool {
+fn fail(what: str, error: *void) -> *void {
     local reason = error == nil ? String() : stringOf(send(error, "localizedDescription"))
     println("imgui metal: could not create {}: {}", what, &reason)
-    return false
+    return nil
 }

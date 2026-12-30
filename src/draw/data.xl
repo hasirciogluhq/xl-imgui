@@ -3,6 +3,7 @@
 from "std" import Vec
 from "../core/types" import Vec2
 from "list" import DrawList
+from "texture" import TextureData
 
 export class DrawData {
     /// Not owned: the lists live longer than the frame.
@@ -13,6 +14,8 @@ export class DrawData {
     displayPos: Vec2
     displaySize: Vec2
     framebufferScale: Vec2
+    /// The textures with requests for the renderer, usually `PlatformIO.textures`; may be nil.
+    textures: *Vec<*TextureData>
 
     fn init(self) {
         self.framebufferScale = Vec2 { x: 1.0, y: 1.0 }
@@ -29,6 +32,13 @@ export class DrawData {
     fn addDrawList(self, list: *DrawList) {
         list.popUnusedDrawCmd()
         if list.cmdBuffer.length() == 0 { return }
+        // Now the data of the callbacks stays where it is.
+        for i in 0..list.cmdBuffer.length() {
+            local cmd = list.cmdBuffer.get(i)
+            if cmd.userCallback != nil && cmd.userCallbackDataSize > 0 {
+                cmd.userCallbackData = list.callbacksData.get(cmd.userCallbackDataOffset as usize) as *void
+            }
+        }
         self.cmdLists.push(list)
         self.totalVtxCount += list.vtxBuffer.length()
         self.totalIdxCount += list.idxBuffer.length()

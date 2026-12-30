@@ -10,13 +10,12 @@ from "std/str" import eq, fromC
 from "std/str/num" import toI64
 from "github.com/hasirciogluhq/xl-window" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId,
     WindowEvent, RawWindowHandle, windowAttributes, logical
-from "../src" import IO, DrawList, DrawListSharedData, DrawData, vec2, col32
+from "../src" import IO, PlatformIO, DrawList, DrawListSharedData, DrawData, TextureData, TextureFormat, vec2, col32,
+    BACKEND_RENDERER_HAS_VTX_OFFSET, DRAW_USE_VTX_OFFSET
 from "../src/backends/xlwindow" import processEvent, newFrame
 from "../src/backends/metal" import Renderer
 from "../src/backends/metal/api" import MTLCreateSystemDefaultDevice, MTLClearColor, NSSize, cls, send, sel, send1,
-    msgU, msgB, msgD, msgSize, msgClearColor, loadFramework, objc_autoreleasePoolPush, objc_autoreleasePoolPop
-
-@library("System") declare fn clock_gettime_nsec_np(clock: u32) -> u64
+    msgU, msgB, msgD, msgSize, msgClearColor, loadFramework, objc_autoreleasePoolPush, objc_autoreleasePoolPop, clock_gettime_nsec_np
 
 /// MTLPixelFormatBGRA8Unorm.
 const BGRA8: u64 = 80
@@ -28,6 +27,9 @@ class App : ApplicationHandler {
     layer: *void
     renderer: *Renderer
     io: *IO
+    platformIo: *PlatformIO
+    /// One white texel for the shapes, until the font atlas brings its own.
+    white: *TextureData
     shared: *DrawListSharedData
     list: *DrawList
     data: *DrawData
@@ -79,8 +81,16 @@ class App : ApplicationHandler {
                 return false
             }
         }
-        self.renderer = new Renderer(self.device)
-        return self.renderer.createDeviceObjects(BGRA8)
+        self.renderer = new Renderer(self.io, self.platformIo, self.device)
+        if (self.io.backendFlags & BACKEND_RENDERER_HAS_VTX_OFFSET) != 0 {
+            self.shared.initialDrawFlags |= DRAW_USE_VTX_OFFSET
+        }
+        self.white.create(TextureFormat.RGBA32, 1, 1)
+        for i in 0..4 { *self.white.pixels.get(i as usize) = 255 }
+        self.white.refCount = 1
+        self.platformIo.textures.push(self.white)
+        self.shared.texUvWhitePixel = vec2(0.5, 0.5)
+        return true
     }
 
     override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
@@ -110,6 +120,7 @@ class App : ApplicationHandler {
         local io = self.io
         local list = self.list
         list.resetForNewFrame()
+        list.pushTexture(self.white.texRef())
         list.pushClipRect(vec2(0.0, 0.0), io.displaySize)
 
         list.addRectFilled(vec2(40.0, 40.0), vec2(360.0, 260.0), col32(36, 36, 44, 255))
@@ -163,6 +174,7 @@ class App : ApplicationHandler {
         self.data.clear()
         self.data.displaySize = self.io.displaySize
         self.data.framebufferScale = self.io.displayFramebufferScale
+        self.data.textures = &self.platformIo.textures
         self.data.addDrawList(self.list)
 
         local size = self.window.innerSize()
@@ -179,6 +191,7 @@ class App : ApplicationHandler {
         msgU(color, sel("setLoadAction:"), 2)       // clear
         msgU(color, sel("setStoreAction:"), 1)      // store
         msgClearColor(color, sel("setClearColor:"), MTLClearColor { red: 0.10, green: 0.11, blue: 0.13, alpha: 1.0 })
+        self.renderer.newFrame(pass)
 
         local encoder = send1(commandBuffer, "renderCommandEncoderWithDescriptor:", pass)
         self.renderer.renderDrawData(self.data, commandBuffer, encoder)
@@ -205,6 +218,10 @@ class App : ApplicationHandler {
     defer delete app
     app.io = new IO()
     defer delete app.io
+    app.platformIo = new PlatformIO()
+    defer delete app.platformIo
+    app.white = new TextureData()
+    defer delete app.white
     app.shared = new DrawListSharedData()
     defer delete app.shared
     app.list = new DrawList(app.shared)

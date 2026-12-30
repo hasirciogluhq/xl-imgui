@@ -1,4 +1,4 @@
-// The part of ImGuiIO a backend needs: the display, the time and the mouse events.
+// The part of ImGuiIO a backend needs: the display, the time, the mouse events and what the renderer can do.
 //
 // Temporary: imgui.cpp keeps the event queue in ImGuiContext and drains it in NewFrame (UpdateInputEvents). There is no
 // context yet, so the queue lives here and `updateInputEvents` applies it. The context replaces both.
@@ -8,6 +8,10 @@ from "types" import Vec2, floorF
 
 /// -FLT_MAX: the mouse position when there is no mouse.
 export const NO_MOUSE: f32 = -340282346638528859811704183484516925440.0
+
+/// ImGuiBackendFlags, the ones of a renderer.
+export const BACKEND_RENDERER_HAS_VTX_OFFSET: u32 = 1 << 3
+export const BACKEND_RENDERER_HAS_TEXTURES: u32 = 1 << 4
 
 enum InputEvent {
     MousePos(f32, f32)
@@ -26,6 +30,9 @@ export class IO {
     mouseWheelH: f32
     appFocusLost: bool
     events: Vec<InputEvent>
+    backendFlags: u32
+    backendRendererName: str
+    backendRendererUserData: *void
 
     fn init(self) {
         self.displaySize = Vec2 { x: -1.0, y: -1.0 }

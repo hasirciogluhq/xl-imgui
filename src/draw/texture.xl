@@ -1,0 +1,111 @@
+// ImTextureData and ImTextureRef of imgui.h: how the library asks a renderer to create, update and destroy textures.
+
+from "std" import assert, Vec
+
+/// ImTextureID_Invalid.
+export const TEXTURE_ID_INVALID: u64 = 0
+
+export enum TextureFormat: i32 { RGBA32, Alpha8 }
+
+export enum TextureStatus: i32 {
+    OK,
+    /// The renderer destroyed it.
+    Destroyed,
+    /// Requests to the renderer. It sets OK, or Destroyed, when done.
+    WantCreate,
+    WantUpdates,
+    WantDestroy,
+}
+
+/// ImTextureRect.
+export struct TextureRect { x: u16, y: u16, w: u16, h: u16 }
+
+/// ImTextureData: the pixels of one texture and what the renderer keeps for it.
+export class TextureData {
+    uniqueId: i32
+    status: TextureStatus
+    backendUserData: *void
+    /// What draw commands carry. The renderer sets it.
+    texId: u64
+    format: TextureFormat
+    width: i32
+    height: i32
+    bytesPerPixel: i32
+    pixels: Vec<u8>
+    usedRect: TextureRect
+    /// The box around all queued updates.
+    updateRect: TextureRect
+    updates: Vec<TextureRect>
+    /// Frames in a row without a use of it; above 0 when the status is WantDestroy.
+    unusedFrames: i32
+    /// How many contexts use it.
+    refCount: u16
+    useColors: bool
+    wantDestroyNextFrame: bool
+
+    fn init(self) {
+        self.status = TextureStatus.Destroyed
+        self.texId = TEXTURE_ID_INVALID
+    }
+
+    /// Zeroed pixels, to be created by the renderer. Only for a destroyed texture.
+    fn create(self, format: TextureFormat, width: i32, height: i32) {
+        assert!(self.status == TextureStatus.Destroyed, "TextureData.create: the texture exists")
+        self.destroyPixels()
+        self.format = format
+        self.status = TextureStatus.WantCreate
+        self.width = width
+        self.height = height
+        self.bytesPerPixel = format == TextureFormat.RGBA32 ? 4 : 1
+        for _ in 0..width * height * self.bytesPerPixel { self.pixels.push(0) }
+        self.usedRect = TextureRect { x: 0, y: 0, w: 0, h: 0 }
+        self.updateRect = TextureRect { x: 0xFFFF, y: 0xFFFF, w: 0, h: 0 }
+    }
+
+    fn destroyPixels(self) {
+        self.pixels.clear()
+        self.useColors = false
+    }
+
+    fn pixelsAt(self, x: i32, y: i32) -> *u8 { return self.pixels.get(((x + y * self.width) * self.bytesPerPixel) as usize) }
+
+    fn pitch(self) -> i32 { return self.width * self.bytesPerPixel }
+
+    fn texRef(self) -> TextureRef { return TextureRef { texData: self as *TextureData, texId: TEXTURE_ID_INVALID } }
+
+    /// For the renderer.
+    fn setTexId(self, id: u64) { self.texId = id }
+
+    /// For the renderer. A texture it destroyed without being asked is asked for again.
+    fn setStatus(self, status: TextureStatus) {
+        self.status = status
+        if status == TextureStatus.Destroyed && !self.wantDestroyNextFrame && self.pixels.length() > 0 {
+            self.status = TextureStatus.WantCreate
+        }
+    }
+}
+
+/// ImTextureRef: a texture of the library (`texData`), or one of the user (`texId`).
+export struct TextureRef { texData: *TextureData, texId: u64 }
+
+export fn userTexture(id: u64) -> TextureRef { return TextureRef { texData: nil, texId: id } }
+
+export fn sameTexture(a: TextureRef, b: TextureRef) -> bool { return a.texData == b.texData && a.texId == b.texId }
+
+/// ImTextureRef::GetTexID.
+export fn texIdOf(ref: TextureRef) -> u64 { return ref.texData != nil ? ref.texData.texId : ref.texId }
+
+#if test
+from "std" import assert
+
+@test fn destroyedWithoutARequestIsAskedForAgain() {
+    local tex = TextureData()
+    tex.create(TextureFormat.RGBA32, 2, 2)
+    tex.setStatus(TextureStatus.OK)
+    tex.setStatus(TextureStatus.Destroyed)
+    assert!(tex.status == TextureStatus.WantCreate)
+    tex.wantDestroyNextFrame = true
+    tex.setStatus(TextureStatus.Destroyed)
+    assert!(tex.status == TextureStatus.Destroyed)
+}
+#endif

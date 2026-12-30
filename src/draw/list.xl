@@ -1,11 +1,11 @@
 // ImDrawList of imgui_draw.cpp: vertices, indices and draw commands. The functions keep the order and the arithmetic of
 // the original, because the parity test compares their output bit by bit.
 //
-// Not ported yet: textures (`textureId` stays 0, the white texel), callbacks, the channel splitter, paths, rounding,
-// lines and text.
+// Not ported yet: the channel splitter, paths, rounding, lines and text.
 
-from "std" import Vec
+from "std" import assert, Vec
 from "../core/types" import Vec2, Vec4, COL32_A_MASK, minF, maxF, isTruncated, sqrtF, rsqrtPrecise
+from "texture" import TextureRef, sameTexture
 
 /// ImDrawFlags, the ones used so far.
 export const DRAW_JOIN_MITER: u32 = 1 << 10
@@ -22,14 +22,22 @@ const POLYLINE_CONVEX_POLY_MAX_BEVELS: usize = 2
 /// ImDrawVert, 20 bytes.
 @repr(c) export struct DrawVert { pos: Vec2, uv: Vec2, col: u32 }
 
+/// ImDrawCallback: called by the renderer in place of drawing.
+export type DrawCallback = fn(*DrawList, *DrawCmd)
+
 /// ImDrawCmd: one draw call.
 export struct DrawCmd {
     clipRect: Vec4
-    textureId: u64
+    texRef: TextureRef
     /// Added to every index of the command.
     vtxOffset: u32
     idxOffset: u32
     elemCount: u32
+    userCallback: DrawCallback
+    /// The pointer given to `addCallback`, or the copy of the data in the list.
+    userCallbackData: *void
+    userCallbackDataSize: i32
+    userCallbackDataOffset: i32
 }
 
 /// ImDrawListSharedData, the fields used so far.
@@ -54,12 +62,14 @@ export class DrawList {
     flags: u32
     data: *DrawListSharedData
     headerClipRect: Vec4
-    headerTextureId: u64
+    headerTexRef: TextureRef
     headerVtxOffset: u32
     vtxCurrentIdx: u32
     vtxWrite: usize
     idxWrite: usize
     clipRectStack: Vec<Vec4>
+    textureStack: Vec<TextureRef>
+    callbacksData: Vec<u8>
     fringeScale: f32
     invFringeScale: f32
     fringeScaleIsInteger: bool
@@ -76,12 +86,14 @@ export class DrawList {
         self.vtxBuffer.clear()
         self.flags = self.data.initialDrawFlags
         self.headerClipRect = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-        self.headerTextureId = 0
+        self.headerTexRef = TextureRef { texData: nil, texId: 0 }
         self.headerVtxOffset = 0
         self.vtxCurrentIdx = 0
         self.vtxWrite = 0
         self.idxWrite = 0
         self.clipRectStack.clear()
+        self.textureStack.clear()
+        self.callbacksData.clear()
         self.cmdBuffer.push(DrawCmd {})
     }
 
@@ -95,7 +107,7 @@ export class DrawList {
     fn addDrawCmd(self) {
         self.cmdBuffer.push(DrawCmd {
             clipRect: self.headerClipRect,
-            textureId: self.headerTextureId,
+            texRef: self.headerTexRef,
             vtxOffset: self.headerVtxOffset,
             idxOffset: self.idxBuffer.length() as u32,
             elemCount: 0,
@@ -104,7 +116,38 @@ export class DrawList {
 
     /// _PopUnusedDrawCmd: the list takes no more primitives after it.
     fn popUnusedDrawCmd(self) {
-        while self.cmdBuffer.length() > 0 && self.cmdBuffer.last().elemCount == 0 { self.cmdBuffer.pop() }
+        while self.cmdBuffer.length() > 0 {
+            local curr = self.cmdBuffer.last()
+            if curr.elemCount != 0 || curr.userCallback != nil { return }
+            self.cmdBuffer.pop()
+        }
+    }
+
+    /// AddCallback. With `dataSize` above 0 the list keeps a copy of the data.
+    fn addCallback(self, callback: DrawCallback, data: *void = nil, dataSize: usize = 0) {
+        assert!(callback != nil, "DrawList.addCallback: nil callback")
+        if self.cmdBuffer.last().elemCount != 0 { self.addDrawCmd() }
+        local curr = self.cmdBuffer.last()
+        curr.userCallback = callback
+        if dataSize == 0 {
+            curr.userCallbackData = data
+            curr.userCallbackDataSize = 0
+            curr.userCallbackDataOffset = -1
+        } else {
+            // The address is set when the frame is finished: the buffer may still move.
+            curr.userCallbackData = nil
+            curr.userCallbackDataSize = dataSize as i32
+            curr.userCallbackDataOffset = self.callbacksData.length() as i32
+            local bytes = data as *u8
+            for i in 0..dataSize { self.callbacksData.push(*((bytes as usize + i) as *u8)) }
+        }
+        self.addDrawCmd()   // a new command after the callback
+    }
+
+    /// Whether `cmd` could take the primitives of the current header.
+    fn headerMatches(self, cmd: *DrawCmd) -> bool {
+        return sameRect(self.headerClipRect, cmd.clipRect) && sameTexture(self.headerTexRef, cmd.texRef)
+            && self.headerVtxOffset == cmd.vtxOffset
     }
 
     /// _OnChangedClipRect.
@@ -117,13 +160,46 @@ export class DrawList {
         }
         if curr.elemCount == 0 && n > 1 {
             local prev = self.cmdBuffer.get(n - 2)
-            if sameRect(self.headerClipRect, prev.clipRect) && self.headerTextureId == prev.textureId
-                && self.headerVtxOffset == prev.vtxOffset && prev.idxOffset + prev.elemCount == curr.idxOffset {
+            if self.headerMatches(prev) && prev.idxOffset + prev.elemCount == curr.idxOffset
+                && prev.userCallback == nil {
                 self.cmdBuffer.pop()
                 return
             }
         }
         curr.clipRect = self.headerClipRect
+    }
+
+    /// _OnChangedTexture.
+    fn onChangedTexture(self) {
+        local n = self.cmdBuffer.length()
+        local curr = self.cmdBuffer.get(n - 1)
+        if curr.elemCount != 0 && !sameTexture(curr.texRef, self.headerTexRef) {
+            self.addDrawCmd()
+            return
+        }
+        if curr.userCallback != nil { return }
+        if curr.elemCount == 0 && n > 1 {
+            local prev = self.cmdBuffer.get(n - 2)
+            if self.headerMatches(prev) && prev.idxOffset + prev.elemCount == curr.idxOffset
+                && prev.userCallback == nil {
+                self.cmdBuffer.pop()
+                return
+            }
+        }
+        curr.texRef = self.headerTexRef
+    }
+
+    fn pushTexture(self, texRef: TextureRef) {
+        self.textureStack.push(texRef)
+        self.headerTexRef = texRef
+        self.onChangedTexture()
+    }
+
+    fn popTexture(self) {
+        self.textureStack.pop()
+        local n = self.textureStack.length()
+        self.headerTexRef = n == 0 ? TextureRef { texData: nil, texId: 0 } : *self.textureStack.get(n - 1)
+        self.onChangedTexture()
     }
 
     /// _OnChangedVtxOffset.
@@ -208,6 +284,26 @@ export class DrawList {
         self.writeVtx(c.x, a.y, uv, col)
         self.writeVtx(c.x, c.y, uv, col)
         self.writeVtx(a.x, c.y, uv, col)
+    }
+
+    /// PrimRectUV, after `primReserve(6, 4)`.
+    fn primRectUv(self, a: Vec2, c: Vec2, uvA: Vec2, uvC: Vec2, col: u32) {
+        local idx = self.vtxCurrentIdx
+        self.writeTri(idx, idx + 1, idx + 2)
+        self.writeTri(idx, idx + 2, idx + 3)
+        self.writeVtx(a.x, a.y, uvA, col)
+        self.writeVtx(c.x, a.y, Vec2 { x: uvC.x, y: uvA.y }, col)
+        self.writeVtx(c.x, c.y, uvC, col)
+        self.writeVtx(a.x, c.y, Vec2 { x: uvA.x, y: uvC.y }, col)
+    }
+
+    fn addImage(self, texRef: TextureRef, min: Vec2, max: Vec2, uvMin: Vec2, uvMax: Vec2, col: u32 = 0xFFFFFFFF) {
+        if (col & COL32_A_MASK) == 0 { return }
+        local push = !sameTexture(texRef, self.headerTexRef)
+        if push { self.pushTexture(texRef) }
+        self.primReserve(6, 4)
+        self.primRectUv(min, max, uvMin, uvMax, col)
+        if push { self.popTexture() }
     }
 
     /// AddRectFilled with square corners.

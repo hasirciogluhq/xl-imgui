@@ -1,0 +1,213 @@
+// The Metal renderer, drawn offscreen and read back pixel by pixel. macOS only, so it is a program of its own and not
+// part of `xl test`:
+//
+//     MTL_DEBUG_LAYER=1 xl run test/metal/renderer.xl
+
+from "std" import println, Vec
+from "../../src" import IO, PlatformIO, DrawList, DrawListSharedData, DrawData, DrawCmd, TextureData, TextureFormat,
+    TextureStatus, TextureRect, vec2, col32, BACKEND_RENDERER_HAS_VTX_OFFSET, DRAW_USE_VTX_OFFSET
+from "../../src/backends/metal" import Renderer
+from "../../src/backends/metal/api" import MTLCreateSystemDefaultDevice, MTLClearColor, MTLRegion, cls, send, sel,
+    send1, msgU, msgClearColor, msgTextureDescriptor, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+
+@library("objc") @mangle("objc_msgSend") declare fn msgGetBytes(r: *void, s: *void, out: *void, row: u64,
+    region: MTLRegion, level: u64)
+
+const SIZE: usize = 64
+/// BGRA8 read as a u32 is 0xAARRGGBB.
+const RED: u32 = 0xFFFF0000
+const GREEN: u32 = 0xFF00FF00
+const BLUE: u32 = 0xFF0000FF
+const BLACK: u32 = 0xFF000000
+
+global userCallbacks: i32 = 0
+global userCallbackByte: u8 = 0
+global failures: i32 = 0
+
+fn onDraw(list: *DrawList, cmd: *DrawCmd) {
+    userCallbacks += 1
+    if cmd.userCallbackDataSize == 1 { userCallbackByte = *(cmd.userCallbackData as *u8) }
+}
+
+fn check(what: str, got: u32, want: u32) {
+    if got != want {
+        println("FAIL {}: got {}, want {}", what, got, want)
+        failures += 1
+    }
+}
+
+/// A private or managed 2D texture to render into.
+fn makeTarget(device: *void, format: u64, samples: u64) -> *void {
+    local d = msgTextureDescriptor(cls("MTLTextureDescriptor"),
+        sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), format, SIZE as u64, SIZE as u64, false)
+    msgU(d, sel("setUsage:"), 5)                       // render target, shader read
+    msgU(d, sel("setStorageMode:"), 2)                 // private
+    if samples > 1 {
+        msgU(d, sel("setTextureType:"), 4)             // 2D multisample
+        msgU(d, sel("setSampleCount:"), samples)
+    } else if format == 80 {
+        msgU(d, sel("setStorageMode:"), 1)             // managed, to read it back
+    }
+    return send1(device, "newTextureWithDescriptor:", d)
+}
+
+/// Draws one frame into `target` and waits. With `samples` above 1 it renders multisampled with depth and stencil and
+/// resolves into `target`.
+fn draw(renderer: *Renderer, device: *void, queue: *void, target: *void, data: *DrawData, samples: u64) {
+    local pool = objc_autoreleasePoolPush()
+    local pass = send(cls("MTLRenderPassDescriptor"), "renderPassDescriptor")
+    local color = msgU(send(pass, "colorAttachments"), sel("objectAtIndexedSubscript:"), 0)
+    msgU(color, sel("setLoadAction:"), 2)
+    msgClearColor(color, sel("setClearColor:"), MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 })
+    if samples > 1 {
+        send1(color, "setTexture:", send(makeTarget(device, 80, samples), "autorelease"))
+        send1(color, "setResolveTexture:", target)
+        msgU(color, sel("setStoreAction:"), 2)         // resolve
+        // MTLPixelFormatDepth32Float_Stencil8 = 260.
+        local depth = send(makeTarget(device, 260, samples), "autorelease")
+        send1(send(pass, "depthAttachment"), "setTexture:", depth)
+        send1(send(pass, "stencilAttachment"), "setTexture:", depth)
+    } else {
+        send1(color, "setTexture:", target)
+        msgU(color, sel("setStoreAction:"), 1)
+    }
+    local commands = send(queue, "commandBuffer")
+    renderer.newFrame(pass)
+    local encoder = send1(commands, "renderCommandEncoderWithDescriptor:", pass)
+    renderer.renderDrawData(data, commands, encoder)
+    send(encoder, "endEncoding")
+    local blit = send(commands, "blitCommandEncoder")
+    send1(blit, "synchronizeResource:", target)
+    send(blit, "endEncoding")
+    send(commands, "commit")
+    send(commands, "waitUntilCompleted")
+    objc_autoreleasePoolPop(pool)
+}
+
+fn pixel(target: *void, x: usize, y: usize) -> u32 {
+    local pixels: [u32; 4096] = [0; 4096]
+    msgGetBytes(target, sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), &pixels[0] as *void, (SIZE * 4) as u64,
+        MTLRegion { x: 0, y: 0, z: 0, width: SIZE as u64, height: SIZE as u64, depth: 1 }, 0)
+    return pixels[y * SIZE + x]
+}
+
+fn setTexel(tex: *TextureData, x: i32, y: i32, r: u8, g: u8, b: u8) {
+    local p = tex.pixelsAt(x, y)
+    *p = r
+    *((p as usize + 1) as *u8) = g
+    *((p as usize + 2) as *u8) = b
+    *((p as usize + 3) as *u8) = 255
+}
+
+/// Starts a list over the whole target, textured with `tex`.
+fn begin(list: *DrawList, data: *DrawData, tex: *TextureData) {
+    list.resetForNewFrame()
+    list.pushTexture(tex.texRef())
+    list.pushClipRect(vec2(0.0, 0.0), vec2(SIZE as f32, SIZE as f32))
+    data.clear()
+}
+
+@entry fn main() -> i32 {
+    local device = MTLCreateSystemDefaultDevice()
+    if device == nil {
+        println("no Metal device")
+        return 1
+    }
+    local queue = send(device, "newCommandQueue")
+    local target = makeTarget(device, 80, 1)
+
+    local io = new IO()
+    defer delete io
+    local platformIo = new PlatformIO()
+    defer delete platformIo
+    local renderer = new Renderer(io, platformIo, device)
+    defer delete renderer
+
+    // Two texels: red on the left, green on the right.
+    local tex = new TextureData()
+    defer delete tex
+    tex.create(TextureFormat.RGBA32, 2, 1)
+    setTexel(tex, 0, 0, 255, 0, 0)
+    setTexel(tex, 1, 0, 0, 255, 0)
+    tex.refCount = 1
+    platformIo.textures.push(tex)
+
+    local shared = new DrawListSharedData()
+    defer delete shared
+    shared.texUvWhitePixel = vec2(0.25, 0.5)
+    shared.initialDrawFlags |= DRAW_USE_VTX_OFFSET
+    local list = new DrawList(shared)
+    defer delete list
+    local data = new DrawData()
+    defer delete data
+    data.displaySize = vec2(SIZE as f32, SIZE as f32)
+    data.textures = &platformIo.textures
+
+    // Creation, both samplers and the reset of the render state. An image stretched over 64 pixels blends the two
+    // texels in the middle with the linear sampler only.
+    begin(list, data, tex)
+    list.addImage(tex.texRef(), vec2(0.0, 0.0), vec2(64.0, 16.0), vec2(0.0, 0.0), vec2(1.0, 1.0))
+    list.addCallback(platformIo.drawCallbackSetSamplerNearest)
+    list.addImage(tex.texRef(), vec2(0.0, 16.0), vec2(64.0, 32.0), vec2(0.0, 0.0), vec2(1.0, 1.0))
+    list.addCallback(platformIo.drawCallbackResetRenderState)
+    list.addImage(tex.texRef(), vec2(0.0, 32.0), vec2(64.0, 48.0), vec2(0.0, 0.0), vec2(1.0, 1.0))
+    local byte: u8 = 42
+    list.addCallback(onDraw, &byte as *void, 1)
+    data.addDrawList(list)
+    draw(renderer, device, queue, target, data, 1)
+    check("texture created", tex.status == TextureStatus.OK && tex.texId != 0 ? 1 : 0, 1)
+    check("left texel", pixel(target, 4, 40), RED)
+    check("nearest right of the middle", pixel(target, 33, 24), GREEN)
+    check("linear blends the middle", pixel(target, 32, 8) != RED && pixel(target, 32, 8) != GREEN ? 1 : 0, 1)
+    check("reset brings linear back", pixel(target, 32, 40), pixel(target, 32, 8))
+    check("user callback", userCallbacks as u32, 1)
+    check("callback data", userCallbackByte as u32, 42)
+
+    // An update of one texel.
+    setTexel(tex, 0, 0, 0, 0, 255)
+    tex.updates.push(TextureRect { x: 0, y: 0, w: 1, h: 1 })
+    tex.setStatus(TextureStatus.WantUpdates)
+    begin(list, data, tex)
+    list.addRectFilled(vec2(0.0, 0.0), vec2(64.0, 64.0), col32(255, 255, 255, 255))
+    data.addDrawList(list)
+    draw(renderer, device, queue, target, data, 1)
+    check("texture updated", pixel(target, 10, 10), BLUE)
+
+    // Multisampled, with depth and stencil: a second pipeline, then back to the first one.
+    draw(renderer, device, queue, target, data, 4)
+    check("msaa with depth and stencil", pixel(target, 10, 10), BLUE)
+    draw(renderer, device, queue, target, data, 1)
+    check("pipelines cached", renderer.pipelines.length() as u32, 2)
+
+    // More than 64K vertices with 16-bit indices: the last rectangle needs VtxOffset.
+    begin(list, data, tex)
+    for _ in 0..17000 { list.addRectFilled(vec2(0.0, 0.0), vec2(8.0, 8.0), col32(255, 255, 255, 255)) }
+    list.addRectFilled(vec2(32.0, 32.0), vec2(48.0, 48.0), col32(255, 255, 255, 255))
+    data.addDrawList(list)
+    draw(renderer, device, queue, target, data, 1)
+    check("vertex offset used", list.cmdBuffer.last().vtxOffset > 0 ? 1 : 0, 1)
+    check("beyond 64K vertices", pixel(target, 40, 40), BLUE)
+    check("untouched", pixel(target, 60, 60), BLACK)
+    check("buffers reused", renderer.buffers.length() <= 4 ? 1 : 0, 1)
+
+    // A destroy request, honored once a frame passed without a use.
+    tex.wantDestroyNextFrame = true
+    tex.setStatus(TextureStatus.WantDestroy)
+    tex.unusedFrames = 1
+    list.resetForNewFrame()
+    data.clear()
+    list.addCallback(onDraw)
+    data.addDrawList(list)
+    draw(renderer, device, queue, target, data, 1)
+    check("texture destroyed", tex.status == TextureStatus.Destroyed && tex.texId == 0 ? 1 : 0, 1)
+
+    renderer.shutdown()
+    check("shutdown clears the flags", io.backendFlags & BACKEND_RENDERER_HAS_VTX_OFFSET, 0)
+
+    send(target, "release")
+    send(queue, "release")
+    send(device, "release")
+    if failures != 0 { return 1 }
+    println("metal renderer: ok")
+    return 0
+}

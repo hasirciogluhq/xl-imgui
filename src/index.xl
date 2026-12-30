@@ -3,5 +3,7 @@
 
 export * from "core/types"
 export * from "core/io"
+export * from "core/platform_io"
+export * from "draw/texture"
 export * from "draw/list"
 export * from "draw/data"
