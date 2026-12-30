@@ -1,0 +1,7 @@
+.xlang/
+xlang.local.toml
+xlang.lock
+.DS_Store
+
+# the reference clone of Dear ImGui
+imgui/

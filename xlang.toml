@@ -1,0 +1,8 @@
+[package]
+name = "github.com/hasirciogluhq/xl-imgui"
+description = "A port of Dear ImGui, the immediate-mode graphical user interface library"
+license = "Apache-2.0"
+root = "src"
+
+[dependencies]
+"github.com/hasirciogluhq/xl-window" = "v0.3.2"
