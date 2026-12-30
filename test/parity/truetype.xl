@@ -1,0 +1,222 @@
+// The scenarios of truetype.cpp, run by this library. The output of both must be the same, byte for byte. With paths
+// as arguments, those fonts are dumped instead.
+
+from "std" import print, println, String, Vec, fsReadAllString
+from "std/os/args" import fromArgv
+from "../../src/stb/truetype" import FontInfo, getFontOffsetForIndex, initFont, findGlyphIndex, getFontVMetrics,
+    getGlyphHMetrics, scaleForPixelHeight, getGlyphBitmapBox, getGlyphBitmapBoxSubpixel, makeGlyphBitmapSubpixel,
+    makeGlyphBitmapSubpixelPrefilter
+from "../../src/stb/truetype_shape" import getGlyphShape, VCUBIC
+
+/// A number as eight hex digits.
+fn hex(u: u32) -> String {
+    local out = String()
+    for i in 0..8 {
+        local digit = ((u >> (28 - 4 * i as u32)) & 15) as u8
+        out.push(digit < 10 ? b'0' + digit : b'a' + digit - 10)
+    }
+    return out
+}
+
+fn bits(f: f32) -> u32 {
+    local copy = f
+    return *(&copy as *void as *u32)
+}
+
+fn fnv(start: u32, v: i32) -> u32 {
+    local h = start
+    local u = v as u32
+    for i in 0..4 { h = (h ^ ((u >> (8 * i as u32)) & 255)) * 16777619 }
+    return h
+}
+
+fn hashBytes(bytes: *Vec<u8>) -> u32 {
+    local h: u32 = 2166136261
+    for b in *bytes { h = (h ^ *b as u32) * 16777619 }
+    return h
+}
+
+fn zeros(n: i32) -> Vec<u8> {
+    local out = Vec<u8>()
+    out.reserve(n as usize)
+    for i in 0..n { out.push(0) }
+    return out
+}
+
+const HEIGHTS: [f32; 5] = [8.0, 13.0, 16.5, 40.0, 100.0]
+
+struct Variant {
+    oversampleX: i32
+    oversampleY: i32
+    shiftX: f32
+    shiftY: f32
+}
+
+fn variant(i: i32) -> Variant {
+    switch i {
+        case 0 { return Variant { oversampleX: 1, oversampleY: 1, shiftX: 0.0, shiftY: 0.0 } }
+        case 1 { return Variant { oversampleX: 2, oversampleY: 1, shiftX: 0.0, shiftY: 0.0 } }
+        case 2 { return Variant { oversampleX: 3, oversampleY: 1, shiftX: 0.333, shiftY: 0.0 } }
+        case 3 { return Variant { oversampleX: 2, oversampleY: 2, shiftX: 0.5, shiftY: 0.25 } }
+        case 4 { return Variant { oversampleX: 5, oversampleY: 4, shiftX: -0.3, shiftY: 0.7 } }
+        default { return Variant { oversampleX: 8, oversampleY: 8, shiftX: 0.0, shiftY: 0.0 } }
+    }
+}
+
+const CODEPOINTS: [i32; 30] = [
+    32, 33, 37, 38, 48, 64, 65, 66, 77, 87, 103, 105, 106, 123, 126,
+    160, 197, 199, 233, 241, 252, 937, 1046, 8230, 8364, 9731, 19968, 57344, 65533, 1114111,
+]
+
+/// Renders as ImGui does: a clear bitmap of the box plus the margin of the filter.
+fn render(info: *FontInfo, glyph: i32, scale: f32, v: Variant, print: bool) -> u32 {
+    local scaleX = scale * v.oversampleX as f32
+    local scaleY = scale * v.oversampleY as f32
+    local box = getGlyphBitmapBoxSubpixel(info, glyph, scaleX, scaleY, v.shiftX, v.shiftY)
+    local w = box.x1 - box.x0 + v.oversampleX - 1
+    local h = box.y1 - box.y0 + v.oversampleY - 1
+    local hash: u32 = 0
+    local subX: f32 = 0.0
+    local subY: f32 = 0.0
+    if box.x0 != box.x1 && box.y0 != box.y1 {
+        local pixels = zeros(w * h)
+        local (sx, sy) = makeGlyphBitmapSubpixelPrefilter(info, pixels.get(0), w, h, w, scaleX, scaleY, v.shiftX,
+            v.shiftY, v.oversampleX, v.oversampleY, glyph)
+        subX = sx
+        subY = sy
+        hash = hashBytes(&pixels)
+    }
+    if print {
+        println(" box {} {} {} {} size {} {} hash {} sub {} {}", box.x0, box.y0, box.x1, box.y1, w, h, hex(hash),
+            hex(bits(subX)), hex(bits(subY)))
+    }
+    return fnv(fnv(fnv(fnv(fnv(hash, box.x0), box.y0), box.x1), box.y1), (bits(subX) ^ bits(subY)) as i32)
+}
+
+/// A bitmap smaller than the box of the glyph, and one larger, with a stride of its own.
+fn renderClipped(info: *FontInfo, glyph: i32, scale: f32) -> u32 {
+    local box = getGlyphBitmapBox(info, glyph, scale, scale)
+    local hash: u32 = 0
+    local widths: [i32; 3] = [(box.x1 - box.x0) / 2, box.x1 - box.x0 - 1, box.x1 - box.x0 + 3]
+    local heights: [i32; 3] = [(box.y1 - box.y0) / 2, box.y1 - box.y0 - 2, box.y1 - box.y0 + 2]
+    for i in 0..3 {
+        local w = widths[i]
+        local h = heights[i]
+        if w <= 0 || h <= 0 { continue }
+        local stride = w + 5
+        local pixels = zeros(stride * h)
+        makeGlyphBitmapSubpixel(info, pixels.get(0), w, h, stride, scale, scale, 0.0, 0.0, glyph)
+        hash = fnv(hash, hashBytes(&pixels) as i32)
+    }
+    return hash
+}
+
+/// Every glyph, in chunks of 64.
+fn sweep(info: *FontInfo) {
+    local count = info.numGlyphs == 0xffff ? 20 : info.numGlyphs
+    local small = scaleForPixelHeight(info, 13.0)
+    local large = scaleForPixelHeight(info, 71.0)
+    local first: i32 = 0
+    while first < count {
+        local metrics: u32 = 0
+        local shape: u32 = 0
+        local boxes: u32 = 0
+        local bitmap: u32 = 0
+        local clipped: u32 = 0
+        local g = first
+        while g < first + 64 && g < count {
+            local (advance, lsb) = getGlyphHMetrics(info, g)
+            metrics = fnv(fnv(metrics, advance), lsb)
+
+            local vertices = getGlyphShape(info, g)
+            shape = fnv(shape, vertices.length() as i32)
+            for v in vertices {
+                shape = fnv(fnv(fnv(fnv(fnv(shape, v.kind as i32), v.x as i32), v.y as i32), v.cx as i32), v.cy as i32)
+                if v.kind == VCUBIC { shape = fnv(fnv(shape, v.cx1 as i32), v.cy1 as i32) }
+            }
+
+            local b = getGlyphBitmapBox(info, g, small, small)
+            boxes = fnv(fnv(fnv(fnv(boxes, b.x0), b.y0), b.x1), b.y1)
+            b = getGlyphBitmapBoxSubpixel(info, g, large, small, -0.7, 0.45)
+            boxes = fnv(fnv(fnv(fnv(boxes, b.x0), b.y0), b.x1), b.y1)
+
+            bitmap = fnv(bitmap, render(info, g, small, variant(0), false) as i32)
+            bitmap = fnv(bitmap, render(info, g, large, variant(1), false) as i32)
+            clipped = fnv(clipped, renderClipped(info, g, large) as i32)
+            g += 1
+        }
+        println("glyphs {} metrics {} shape {} box {} bitmap {} clipped {}", first, hex(metrics), hex(shape),
+            hex(boxes), hex(bitmap), hex(clipped))
+        first += 64
+    }
+}
+
+fn characterMap(info: *FontInfo) {
+    local hash: u32 = 0
+    local mapped: i32 = 0
+    for c in 0..0x30000 {
+        local g = findGlyphIndex(info, c)
+        hash = fnv(hash, g)
+        if g != 0 { mapped += 1 }
+    }
+    println("cmap mapped {} hash {}", mapped, hex(hash))
+}
+
+fn dump(path: *String, name: *String, samples: bool) -> bool {
+    local file = fsReadAllString(path.cstr())
+    if file.length() == 0 { return false }
+    local data = file.asStr().ptr as *u8
+
+    local index: i32 = 0
+    while true {
+        local offset = getFontOffsetForIndex(data, index)
+        println("font {} {} offset {}", name, index, offset)
+        index += 1
+        if offset < 0 { break }
+        local info = FontInfo {}
+        if !initFont(&info, data, offset) {
+            println("refused")
+            continue
+        }
+        local (ascent, descent, lineGap) = getFontVMetrics(&info)
+        println("glyphs {} vmetrics {} {} {}", info.numGlyphs, ascent, descent, lineGap)
+        for i in 0..5 { println("scale {}", hex(bits(scaleForPixelHeight(&info, HEIGHTS[i])))) }
+        characterMap(&info)
+        sweep(&info)
+        if !samples { continue }
+        for c in 0..30 {
+            local codepoint = CODEPOINTS[c]
+            local g = findGlyphIndex(&info, codepoint)
+            local (advance, lsb) = getGlyphHMetrics(&info, g)
+            println("char {} glyph {} advance {} lsb {}", codepoint, g, advance, lsb)
+            for h in 0..5 {
+                for v in 0..6 {
+                    print("{} {} {}", codepoint, h, v)
+                    render(&info, g, scaleForPixelHeight(&info, HEIGHTS[h]), variant(v), true)
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn dumpFixed(file: str, name: str, samples: bool) -> bool {
+    local path = String("test/parity/fonts/")
+    path.append(file)
+    local title = String(name)
+    return dump(&path, &title, samples)
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local args = fromArgv(argc, argv)
+    if args.length() > 1 {
+        for i in 1..args.length() {
+            if !dump(args.get(i), args.get(i), true) { return 1 }
+        }
+        return 0
+    }
+    if !dumpFixed("ProggyClean.ttf", "ProggyClean", true) { return 1 }
+    if !dumpFixed("Roboto-Medium.ttf", "Roboto-Medium", true) { return 1 }
+    if !dumpFixed("synthetic.ttc", "synthetic", false) { return 1 }
+    return 0
+}

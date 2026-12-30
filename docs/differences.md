@@ -37,6 +37,15 @@ xlang has modules, so the prefixes are dropped: `ImVec2` is `Vec2`, `ImDrawList`
 - Pointer and count pairs are slices, and `packRects` returns `bool`.
 - As in C, a `Context` points into itself and into its nodes: neither may move while in use.
 
+## TrueType (`src/stb/truetype*.xl`)
+
+- Only what `imgui_draw.cpp` calls: no rasterizer version 1, kerning, SDF, SVG, baking or packing, and no
+  `ScaleForMappingEmToPixels`.
+- Out parameters are tuples or `GlyphBox`; shapes are a `Vec<Vertex>`.
+- `makeGlyphBitmapSubpixelPrefilter` panics for an oversampling above 8.
+- As the original, it does not check bounds: a broken font file can read past its end, and a composite glyph that
+  contains itself overflows the stack. Load trusted fonts only.
+
 ## xl-window backend (`src/backends/xlwindow`)
 
 - No keyboard, text input, IME, cursor shapes, clipboard or gamepads.

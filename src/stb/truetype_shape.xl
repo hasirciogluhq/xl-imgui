@@ -1,0 +1,705 @@
+// imstb_truetype.h, the second part: the outline of a glyph, from the glyf table or from CFF charstrings, and its box.
+
+from "std" import assert, Vec
+from "../core/types" import sqrtF
+from "truetype_font" import FontInfo, Buf, newBuf, bufByte, bufGet32, bufSkip, cffInt, cffIndexCount,
+    cffIndexGet, cidGetGlyphSubrs, ttByte, ttChar, ttShort, ttUshort, ttUlong
+
+export const VMOVE: u8 = 1
+export const VLINE: u8 = 2
+export const VCURVE: u8 = 3
+export const VCUBIC: u8 = 4
+
+/// stbtt_vertex. `kind` is the `type` of the original.
+export struct Vertex {
+    x: i16
+    y: i16
+    cx: i16
+    cy: i16
+    cx1: i16
+    cy1: i16
+    kind: u8
+}
+
+/// The box of a glyph, in font units or in pixels.
+export struct GlyphBox {
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+}
+
+fn setVertex(v: *Vertex, kind: u8, x: i32, y: i32, cx: i32, cy: i32) {
+    v.kind = kind
+    v.x = x as i16
+    v.y = y as i16
+    v.cx = cx as i16
+    v.cy = cy as i16
+}
+
+fn getGlyfOffset(info: *FontInfo, glyphIndex: i32) -> i32 {
+    assert!(info.cff.size == 0, "truetype: a CFF font has no glyf table")
+
+    if glyphIndex >= info.numGlyphs { return -1 }     // glyph index out of range
+    if info.indexToLocFormat >= 2 { return -1 }       // unknown index->glyph map format
+
+    local g1: i32 = 0
+    local g2: i32 = 0
+    if info.indexToLocFormat == 0 {
+        g1 = info.glyf + ttUshort(&info.data[info.loca + glyphIndex * 2]) * 2
+        g2 = info.glyf + ttUshort(&info.data[info.loca + glyphIndex * 2 + 2]) * 2
+    } else {
+        g1 = (info.glyf as u32 + ttUlong(&info.data[info.loca + glyphIndex * 4])) as i32
+        g2 = (info.glyf as u32 + ttUlong(&info.data[info.loca + glyphIndex * 4 + 4])) as i32
+    }
+
+    return g1 == g2 ? -1 : g1     // if length is 0, return -1
+}
+
+/// stbtt_GetGlyphBox: the box of a glyph in font units, into `box`. The result is 0, and `box` is left as it was, for a
+/// glyph without an outline.
+export fn getGlyphBox(info: *FontInfo, glyphIndex: i32, box: *GlyphBox) -> i32 {
+    if info.cff.size != 0 { return getGlyphInfoT2(info, glyphIndex, box) }
+    local g = getGlyfOffset(info, glyphIndex)
+    if g < 0 { return 0 }
+
+    box.x0 = ttShort(&info.data[g + 2])
+    box.y0 = ttShort(&info.data[g + 4])
+    box.x1 = ttShort(&info.data[g + 6])
+    box.y1 = ttShort(&info.data[g + 8])
+    return 1
+}
+
+fn closeShape(vertices: *Vec<Vertex>, numVertices: i32, wasOff: bool, startOff: bool, sx: i32, sy: i32, scx: i32,
+    scy: i32, cx: i32, cy: i32) -> i32 {
+    local n = numVertices
+    if startOff {
+        if wasOff {
+            setVertex(vertices.get(n as usize), VCURVE, (cx + scx) >> 1, (cy + scy) >> 1, cx, cy)
+            n += 1
+        }
+        setVertex(vertices.get(n as usize), VCURVE, sx, sy, scx, scy)
+        n += 1
+    } else {
+        if wasOff {
+            setVertex(vertices.get(n as usize), VCURVE, sx, sy, cx, cy)
+        } else {
+            setVertex(vertices.get(n as usize), VLINE, sx, sy, 0, 0)
+        }
+        n += 1
+    }
+    return n
+}
+
+fn getGlyphShapeTT(info: *FontInfo, glyphIndex: i32) -> Vec<Vertex> {
+    local data = info.data
+    local vertices = Vec<Vertex>()
+    local numVertices: i32 = 0
+    local g = getGlyfOffset(info, glyphIndex)
+
+    if g < 0 { return vertices }
+
+    local numberOfContours = ttShort(&data[g])
+
+    if numberOfContours > 0 {
+        local flags: u8 = 0
+        local flagCount: u8 = 0
+        local j: i32 = 0
+        local wasOff = false
+        local startOff = false
+        local endPtsOfContours = g + 10
+        local ins = ttUshort(&data[g + 10 + numberOfContours * 2])
+        local points = g + 10 + numberOfContours * 2 + 2 + ins
+
+        local n = 1 + ttUshort(&data[endPtsOfContours + numberOfContours * 2 - 2])
+
+        local m = n + 2 * numberOfContours     // a loose bound on how many vertices we might need
+        vertices.reserve(m as usize)
+        for i in 0..m { vertices.push(Vertex {}) }
+
+        local nextMove: i32 = 0
+
+        // in first pass, we load uninterpreted data into the allocated array above, shifted to the end of the array so
+        // we won't overwrite it when we create our final data starting from the front
+
+        local off = m - n     // starting offset for uninterpreted data
+
+        // first load flags
+
+        for i in 0..n {
+            if flagCount == 0 {
+                flags = data[points]
+                points += 1
+                if (flags & 8) != 0 {
+                    flagCount = data[points]
+                    points += 1
+                }
+            } else {
+                flagCount -= 1
+            }
+            vertices.get((off + i) as usize).kind = flags
+        }
+
+        // now load x coordinates
+        local x: i32 = 0
+        for i in 0..n {
+            local v = vertices.get((off + i) as usize)
+            flags = v.kind
+            if (flags & 2) != 0 {
+                local dx = data[points] as i32
+                points += 1
+                x += (flags & 16) != 0 ? dx : -dx     // ???
+            } else {
+                if (flags & 16) == 0 {
+                    x = x + ttShort(&data[points])
+                    points += 2
+                }
+            }
+            v.x = x as i16
+        }
+
+        // now load y coordinates
+        local y: i32 = 0
+        for i in 0..n {
+            local v = vertices.get((off + i) as usize)
+            flags = v.kind
+            if (flags & 4) != 0 {
+                local dy = data[points] as i32
+                points += 1
+                y += (flags & 32) != 0 ? dy : -dy     // ???
+            } else {
+                if (flags & 32) == 0 {
+                    y = y + ttShort(&data[points])
+                    points += 2
+                }
+            }
+            v.y = y as i16
+        }
+
+        // now convert them to our format
+        numVertices = 0
+        local sx: i32 = 0
+        local sy: i32 = 0
+        local cx: i32 = 0
+        local cy: i32 = 0
+        local scx: i32 = 0
+        local scy: i32 = 0
+        local i: i32 = 0
+        while i < n {
+            local v = vertices.get((off + i) as usize)
+            flags = v.kind
+            x = v.x as i32
+            y = v.y as i32
+
+            if nextMove == i {
+                if i != 0 {
+                    numVertices = closeShape(&vertices, numVertices, wasOff, startOff, sx, sy, scx, scy, cx, cy)
+                }
+
+                // now start the new one... avoid looking ahead if we're at the end of a contour
+                startOff = (flags & 1) == 0 && i < ttUshort(&data[endPtsOfContours + j * 2])
+                if startOff {
+                    // if we start off with an off-curve point, then when we need to find a point on the curve where we
+                    // can start, and we need to save some state for when we wraparound.
+                    scx = x
+                    scy = y
+                    local next = vertices.get((off + i + 1) as usize)
+                    if (next.kind & 1) == 0 {
+                        // next point is also a curve point, so interpolate an on-point curve
+                        sx = (x + next.x as i32) >> 1
+                        sy = (y + next.y as i32) >> 1
+                    } else {
+                        // otherwise just use the next point as our start point
+                        sx = next.x as i32
+                        sy = next.y as i32
+                        i += 1     // we're using point i+1 as the starting point, so skip it
+                    }
+                } else {
+                    sx = x
+                    sy = y
+                }
+                setVertex(vertices.get(numVertices as usize), VMOVE, sx, sy, 0, 0)
+                numVertices += 1
+                wasOff = false
+                nextMove = 1 + ttUshort(&data[endPtsOfContours + j * 2])
+                j += 1
+            } else {
+                if (flags & 1) == 0 {     // if it's a curve
+                    if wasOff {           // two off-curve control points in a row: interpolate an on-curve midpoint
+                        setVertex(vertices.get(numVertices as usize), VCURVE, (cx + x) >> 1, (cy + y) >> 1, cx, cy)
+                        numVertices += 1
+                    }
+                    cx = x
+                    cy = y
+                    wasOff = true
+                } else {
+                    if wasOff {
+                        setVertex(vertices.get(numVertices as usize), VCURVE, x, y, cx, cy)
+                    } else {
+                        setVertex(vertices.get(numVertices as usize), VLINE, x, y, 0, 0)
+                    }
+                    numVertices += 1
+                    wasOff = false
+                }
+            }
+            i += 1
+        }
+        numVertices = closeShape(&vertices, numVertices, wasOff, startOff, sx, sy, scx, scy, cx, cy)
+        vertices.truncate(numVertices as usize)
+    } else if numberOfContours < 0 {
+        // Compound shapes.
+        local more = true
+        local comp = g + 10
+        while more {
+            local mtx: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+            local flags = ttShort(&data[comp]) & 0xffff
+            comp += 2
+            local gidx = ttShort(&data[comp]) & 0xffff
+            comp += 2
+
+            if (flags & 2) != 0 {     // XY values
+                if (flags & 1) != 0 {     // shorts
+                    mtx[4] = ttShort(&data[comp]) as f32
+                    comp += 2
+                    mtx[5] = ttShort(&data[comp]) as f32
+                    comp += 2
+                } else {
+                    mtx[4] = ttChar(&data[comp]) as f32
+                    comp += 1
+                    mtx[5] = ttChar(&data[comp]) as f32
+                    comp += 1
+                }
+            } else {
+                // @TODO handle matching point
+                assert!(false, "truetype: matching points in a composite glyph are not supported")
+            }
+            if (flags & (1 << 3)) != 0 {     // WE_HAVE_A_SCALE
+                mtx[0] = ttShort(&data[comp]) as f32 / 16384.0
+                mtx[3] = mtx[0]
+                comp += 2
+                mtx[1] = 0.0
+                mtx[2] = 0.0
+            } else if (flags & (1 << 6)) != 0 {     // WE_HAVE_AN_X_AND_YSCALE
+                mtx[0] = ttShort(&data[comp]) as f32 / 16384.0
+                comp += 2
+                mtx[1] = 0.0
+                mtx[2] = 0.0
+                mtx[3] = ttShort(&data[comp]) as f32 / 16384.0
+                comp += 2
+            } else if (flags & (1 << 7)) != 0 {     // WE_HAVE_A_TWO_BY_TWO
+                mtx[0] = ttShort(&data[comp]) as f32 / 16384.0
+                comp += 2
+                mtx[1] = ttShort(&data[comp]) as f32 / 16384.0
+                comp += 2
+                mtx[2] = ttShort(&data[comp]) as f32 / 16384.0
+                comp += 2
+                mtx[3] = ttShort(&data[comp]) as f32 / 16384.0
+                comp += 2
+            }
+
+            // Find transformation scales. Per TrueType spec, these are used ONLY to rescale the offsets (mtx[4],
+            // mtx[5]) when SCALED_COMPONENT_OFFSET (flag bit 11, 0x800) is set.
+            local m = sqrtF(mtx[0] * mtx[0] + mtx[1] * mtx[1])
+            local n = sqrtF(mtx[2] * mtx[2] + mtx[3] * mtx[3])
+            // Default: UNSCALED offsets. Only SCALED_COMPONENT_OFFSET (bit 11) set without UNSCALED_COMPONENT_OFFSET
+            // (bit 12) triggers the offset rescale.
+            if (flags & (1 << 11)) != 0 && (flags & (1 << 12)) == 0 {
+                mtx[4] *= m
+                mtx[5] *= n
+            }
+
+            // Get indexed glyph.
+            local compVerts = getGlyphShape(info, gidx)
+            if compVerts.length() > 0 {
+                // Transform vertices: v' = M*v + t. No double-scaling.
+                for i in 0..compVerts.length() {
+                    local v = compVerts.get(i)
+                    local x = v.x as f32
+                    local y = v.y as f32
+                    // C converts float to short through int.
+                    v.x = (mtx[0] * x + mtx[2] * y + mtx[4]) as i32 as i16
+                    v.y = (mtx[1] * x + mtx[3] * y + mtx[5]) as i32 as i16
+                    x = v.cx as f32
+                    y = v.cy as f32
+                    v.cx = (mtx[0] * x + mtx[2] * y + mtx[4]) as i32 as i16
+                    v.cy = (mtx[1] * x + mtx[3] * y + mtx[5]) as i32 as i16
+                }
+                // Append vertices.
+                for i in 0..compVerts.length() { vertices.push(*compVerts.get(i)) }
+            }
+            // More components ?
+            more = (flags & (1 << 5)) != 0
+        }
+    }
+    // numberOfContours == 0, do nothing
+
+    return vertices
+}
+
+/// stbtt__csctx: the state of a charstring run.
+struct CsCtx {
+    bounds: bool
+    started: bool
+    firstX: f32
+    firstY: f32
+    x: f32
+    y: f32
+    minX: i32
+    maxX: i32
+    minY: i32
+    maxY: i32
+
+    pvertices: *Vertex
+    numVertices: i32
+}
+
+fn trackVertex(c: *CsCtx, x: i32, y: i32) {
+    if x > c.maxX || !c.started { c.maxX = x }
+    if y > c.maxY || !c.started { c.maxY = y }
+    if x < c.minX || !c.started { c.minX = x }
+    if y < c.minY || !c.started { c.minY = y }
+    c.started = true
+}
+
+fn csctxV(c: *CsCtx, kind: u8, x: i32, y: i32, cx: i32, cy: i32, cx1: i32, cy1: i32) {
+    if c.bounds {
+        trackVertex(c, x, y)
+        if kind == VCUBIC {
+            trackVertex(c, cx, cy)
+            trackVertex(c, cx1, cy1)
+        }
+    } else {
+        local v = &c.pvertices[c.numVertices]
+        setVertex(v, kind, x, y, cx, cy)
+        v.cx1 = cx1 as i16
+        v.cy1 = cy1 as i16
+    }
+    c.numVertices += 1
+}
+
+fn csctxCloseShape(ctx: *CsCtx) {
+    if ctx.firstX != ctx.x || ctx.firstY != ctx.y {
+        csctxV(ctx, VLINE, ctx.firstX as i32, ctx.firstY as i32, 0, 0, 0, 0)
+    }
+}
+
+fn rmoveTo(ctx: *CsCtx, dx: f32, dy: f32) {
+    csctxCloseShape(ctx)
+    ctx.x = ctx.x + dx
+    ctx.firstX = ctx.x
+    ctx.y = ctx.y + dy
+    ctx.firstY = ctx.y
+    csctxV(ctx, VMOVE, ctx.x as i32, ctx.y as i32, 0, 0, 0, 0)
+}
+
+fn rlineTo(ctx: *CsCtx, dx: f32, dy: f32) {
+    ctx.x += dx
+    ctx.y += dy
+    csctxV(ctx, VLINE, ctx.x as i32, ctx.y as i32, 0, 0, 0, 0)
+}
+
+fn rccurveTo(ctx: *CsCtx, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx3: f32, dy3: f32) {
+    local cx1 = ctx.x + dx1
+    local cy1 = ctx.y + dy1
+    local cx2 = cx1 + dx2
+    local cy2 = cy1 + dy2
+    ctx.x = cx2 + dx3
+    ctx.y = cy2 + dy3
+    csctxV(ctx, VCUBIC, ctx.x as i32, ctx.y as i32, cx1 as i32, cy1 as i32, cx2 as i32, cy2 as i32)
+}
+
+fn getSubr(index: Buf, number: i32) -> Buf {
+    local idx = index
+    local n = number
+    local count = cffIndexCount(&idx)
+    local bias: i32 = 107
+    if count >= 33900 {
+        bias = 32768
+    } else if count >= 1240 {
+        bias = 1131
+    }
+    n += bias
+    if n < 0 || n >= count { return newBuf(nil, 0) }
+    return cffIndexGet(idx, n)
+}
+
+fn runCharstring(info: *FontInfo, glyphIndex: i32, c: *CsCtx) -> bool {
+    local inHeader = true
+    local maskBits: i32 = 0
+    local subrStackHeight: i32 = 0
+    local sp: i32 = 0
+    local hasSubrs = false
+    local s: [f32; 48] = [0.0; 48]
+    local subrStack: [Buf; 10] = [Buf {}; 10]
+    local subrs = info.subrs
+    local f: f32 = 0.0
+
+    // this currently ignores the initial width value, which isn't needed if we have hmtx
+    local b = cffIndexGet(info.charstrings, glyphIndex)
+    while b.cursor < b.size {
+        local i: i32 = 0
+        local clearStack = true
+        local b0 = bufByte(&b)
+        switch b0 {
+            // @TODO implement hinting
+            case 0x13, 0x14 {   // hintmask, cntrmask
+                if inHeader { maskBits += sp / 2 }   // implicit "vstem"
+                inHeader = false
+                bufSkip(&b, (maskBits + 7) / 8)
+            }
+
+            case 0x01, 0x03, 0x12, 0x17 {   // hstem, vstem, hstemhm, vstemhm
+                maskBits += sp / 2
+            }
+
+            case 0x15 {   // rmoveto
+                inHeader = false
+                if sp < 2 { return false }
+                rmoveTo(c, s[sp - 2], s[sp - 1])
+            }
+            case 0x04 {   // vmoveto
+                inHeader = false
+                if sp < 1 { return false }
+                rmoveTo(c, 0.0, s[sp - 1])
+            }
+            case 0x16 {   // hmoveto
+                inHeader = false
+                if sp < 1 { return false }
+                rmoveTo(c, s[sp - 1], 0.0)
+            }
+
+            case 0x05 {   // rlineto
+                if sp < 2 { return false }
+                while i + 1 < sp {
+                    rlineTo(c, s[i], s[i + 1])
+                    i += 2
+                }
+            }
+
+            // hlineto/vlineto and vhcurveto/hvcurveto alternate horizontal and vertical starting from a different place.
+            case 0x07, 0x06 {   // vlineto, hlineto
+                if sp < 1 { return false }
+                local horizontal = b0 == 0x06
+                while i < sp {
+                    if horizontal {
+                        rlineTo(c, s[i], 0.0)
+                    } else {
+                        rlineTo(c, 0.0, s[i])
+                    }
+                    horizontal = !horizontal
+                    i += 1
+                }
+            }
+
+            case 0x1F, 0x1E {   // hvcurveto, vhcurveto
+                if sp < 4 { return false }
+                local horizontal = b0 == 0x1F
+                while i + 3 < sp {
+                    if horizontal {
+                        rccurveTo(c, s[i], 0.0, s[i + 1], s[i + 2], (sp - i == 5) ? s[i + 4] : 0.0, s[i + 3])
+                    } else {
+                        rccurveTo(c, 0.0, s[i], s[i + 1], s[i + 2], s[i + 3], (sp - i == 5) ? s[i + 4] : 0.0)
+                    }
+                    horizontal = !horizontal
+                    i += 4
+                }
+            }
+
+            case 0x08 {   // rrcurveto
+                if sp < 6 { return false }
+                while i + 5 < sp {
+                    rccurveTo(c, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5])
+                    i += 6
+                }
+            }
+
+            case 0x18 {   // rcurveline
+                if sp < 8 { return false }
+                while i + 5 < sp - 2 {
+                    rccurveTo(c, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5])
+                    i += 6
+                }
+                if i + 1 >= sp { return false }
+                rlineTo(c, s[i], s[i + 1])
+            }
+
+            case 0x19 {   // rlinecurve
+                if sp < 8 { return false }
+                while i + 1 < sp - 6 {
+                    rlineTo(c, s[i], s[i + 1])
+                    i += 2
+                }
+                if i + 5 >= sp { return false }
+                rccurveTo(c, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5])
+            }
+
+            case 0x1A, 0x1B {   // vvcurveto, hhcurveto
+                if sp < 4 { return false }
+                f = 0.0
+                if (sp & 1) != 0 {
+                    f = s[i]
+                    i += 1
+                }
+                while i + 3 < sp {
+                    if b0 == 0x1B {
+                        rccurveTo(c, s[i], f, s[i + 1], s[i + 2], s[i + 3], 0.0)
+                    } else {
+                        rccurveTo(c, f, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3])
+                    }
+                    f = 0.0
+                    i += 4
+                }
+            }
+
+            case 0x0A, 0x1D {   // callsubr, callgsubr
+                if b0 == 0x0A && !hasSubrs {
+                    if info.fdSelect.size != 0 { subrs = cidGetGlyphSubrs(info, glyphIndex) }
+                    hasSubrs = true
+                }
+                if sp < 1 { return false }
+                sp -= 1
+                local v = s[sp] as i32
+                if subrStackHeight >= 10 { return false }   // recursion limit
+                subrStack[subrStackHeight] = b
+                subrStackHeight += 1
+                b = getSubr(b0 == 0x0A ? subrs : info.gsubrs, v)
+                if b.size == 0 { return false }             // subr not found
+                b.cursor = 0
+                clearStack = false
+            }
+
+            case 0x0B {   // return
+                if subrStackHeight <= 0 { return false }    // return outside subr
+                subrStackHeight -= 1
+                b = subrStack[subrStackHeight]
+                clearStack = false
+            }
+
+            case 0x0E {   // endchar
+                csctxCloseShape(c)
+                return true
+            }
+
+            case 0x0C {   // two-byte escape
+                local b1 = bufByte(&b)
+                switch b1 {
+                    // @TODO These "flex" implementations ignore the flex-depth and resolution, and always draw beziers.
+                    case 0x22 {   // hflex
+                        if sp < 7 { return false }
+                        local dx1 = s[0]
+                        local dx2 = s[1]
+                        local dy2 = s[2]
+                        local dx3 = s[3]
+                        local dx4 = s[4]
+                        local dx5 = s[5]
+                        local dx6 = s[6]
+                        rccurveTo(c, dx1, 0.0, dx2, dy2, dx3, 0.0)
+                        rccurveTo(c, dx4, 0.0, dx5, -dy2, dx6, 0.0)
+                    }
+
+                    case 0x23 {   // flex
+                        if sp < 13 { return false }
+                        // fd is s[12]
+                        rccurveTo(c, s[0], s[1], s[2], s[3], s[4], s[5])
+                        rccurveTo(c, s[6], s[7], s[8], s[9], s[10], s[11])
+                    }
+
+                    case 0x24 {   // hflex1
+                        if sp < 9 { return false }
+                        local dx1 = s[0]
+                        local dy1 = s[1]
+                        local dx2 = s[2]
+                        local dy2 = s[3]
+                        local dx3 = s[4]
+                        local dx4 = s[5]
+                        local dx5 = s[6]
+                        local dy5 = s[7]
+                        local dx6 = s[8]
+                        rccurveTo(c, dx1, dy1, dx2, dy2, dx3, 0.0)
+                        rccurveTo(c, dx4, 0.0, dx5, dy5, dx6, -(dy1 + dy2 + dy5))
+                    }
+
+                    case 0x25 {   // flex1
+                        if sp < 11 { return false }
+                        local dx1 = s[0]
+                        local dy1 = s[1]
+                        local dx2 = s[2]
+                        local dy2 = s[3]
+                        local dx3 = s[4]
+                        local dy3 = s[5]
+                        local dx4 = s[6]
+                        local dy4 = s[7]
+                        local dx5 = s[8]
+                        local dy5 = s[9]
+                        local dx6 = s[10]
+                        local dy6 = s[10]
+                        local dx = dx1 + dx2 + dx3 + dx4 + dx5
+                        local dy = dy1 + dy2 + dy3 + dy4 + dy5
+                        if (dx < 0.0 ? -dx : dx) > (dy < 0.0 ? -dy : dy) {
+                            dy6 = -dy
+                        } else {
+                            dx6 = -dx
+                        }
+                        rccurveTo(c, dx1, dy1, dx2, dy2, dx3, dy3)
+                        rccurveTo(c, dx4, dy4, dx5, dy5, dx6, dy6)
+                    }
+
+                    default { return false }   // unimplemented
+                }
+            }
+
+            default {
+                if b0 != 255 && b0 != 28 && b0 < 32 { return false }   // reserved operator
+
+                // push immediate
+                if b0 == 255 {
+                    f = (bufGet32(&b) as i32) as f32 / 65536.0
+                } else {
+                    bufSkip(&b, -1)
+                    f = (cffInt(&b) as i16) as f32
+                }
+                if sp >= 48 { return false }   // push stack overflow
+                s[sp] = f
+                sp += 1
+                clearStack = false
+            }
+        }
+        if clearStack { sp = 0 }
+    }
+    return false   // no endchar
+}
+
+fn getGlyphShapeT2(info: *FontInfo, glyphIndex: i32) -> Vec<Vertex> {
+    // runs the charstring twice, once to count and once to output (to avoid realloc)
+    local countCtx = CsCtx { bounds: true }
+    local outputCtx = CsCtx {}
+    local vertices = Vec<Vertex>()
+    if runCharstring(info, glyphIndex, &countCtx) {
+        vertices.reserve(countCtx.numVertices as usize)
+        for i in 0..countCtx.numVertices { vertices.push(Vertex {}) }
+        outputCtx.pvertices = vertices.slot(0)
+        if runCharstring(info, glyphIndex, &outputCtx) {
+            assert!(outputCtx.numVertices == countCtx.numVertices, "truetype: the two charstring runs differ")
+            return vertices
+        }
+    }
+    vertices.clear()
+    return vertices
+}
+
+fn getGlyphInfoT2(info: *FontInfo, glyphIndex: i32, box: *GlyphBox) -> i32 {
+    local c = CsCtx { bounds: true }
+    local r = runCharstring(info, glyphIndex, &c)
+    box.x0 = r ? c.minX : 0
+    box.y0 = r ? c.minY : 0
+    box.x1 = r ? c.maxX : 0
+    box.y1 = r ? c.maxY : 0
+    return r ? c.numVertices : 0
+}
+
+/// The outline of a glyph, empty when it has none.
+export fn getGlyphShape(info: *FontInfo, glyphIndex: i32) -> Vec<Vertex> {
+    if info.cff.size == 0 { return getGlyphShapeTT(info, glyphIndex) }
+    return getGlyphShapeT2(info, glyphIndex)
+}

@@ -1,0 +1,181 @@
+// imstb_truetype.h (stb_truetype), the part Dear ImGui uses: the module to import. This file has the metrics, the
+// bitmap boxes, the rendering of a glyph and the oversampling prefilters; the rest is in truetype_font.xl (the file and
+// the character map), truetype_shape.xl (outlines) and truetype_raster.xl (the rasterizer). Kerning, SDF, SVG and the
+// baking and packing APIs are not ported.
+//
+// The data of a font is trusted, as in the original: no read is checked against the size of the file.
+
+from "std" import assert
+from "../core/types" import floorF
+from "truetype_font" import FontInfo, ttShort, ttUshort
+from "truetype_shape" import GlyphBox, getGlyphBox, getGlyphShape
+from "truetype_raster" import Bitmap, rasterize
+
+export { FontInfo, getFontOffsetForIndex, initFont, findGlyphIndex } from "truetype_font"
+export { GlyphBox } from "truetype_shape"
+
+/// STBTT_MAX_OVERSAMPLE.
+export const MAX_OVERSAMPLE = 8
+const OVER_MASK: i32 = 7
+
+/// The advance width and the left side bearing of a glyph, in font units.
+export fn getGlyphHMetrics(info: *FontInfo, glyphIndex: i32) -> (i32, i32) {
+    local numOfLongHorMetrics = ttUshort(&info.data[info.hhea + 34])
+    if glyphIndex < numOfLongHorMetrics {
+        return (ttShort(&info.data[info.hmtx + 4 * glyphIndex]), ttShort(&info.data[info.hmtx + 4 * glyphIndex + 2]))
+    }
+    return (ttShort(&info.data[info.hmtx + 4 * (numOfLongHorMetrics - 1)]),
+        ttShort(&info.data[info.hmtx + 4 * numOfLongHorMetrics + 2 * (glyphIndex - numOfLongHorMetrics)]))
+}
+
+/// The ascent, the descent (usually negative) and the line gap of the font, in font units.
+export fn getFontVMetrics(info: *FontInfo) -> (i32, i32, i32) {
+    return (ttShort(&info.data[info.hhea + 4]), ttShort(&info.data[info.hhea + 6]), ttShort(&info.data[info.hhea + 8]))
+}
+
+/// The scale that makes ascent minus descent `height` pixels.
+export fn scaleForPixelHeight(info: *FontInfo, height: f32) -> f32 {
+    local fheight = ttShort(&info.data[info.hhea + 4]) - ttShort(&info.data[info.hhea + 6])
+    return height / fheight as f32
+}
+
+/// STBTT_iceil: (int)ceilf(x).
+fn iceil(x: f32) -> i32 {
+    local i = x as i32
+    return (i as f32) < x ? i + 1 : i
+}
+
+/// The pixels a glyph touches at a scale and a subpixel shift; all zero for a glyph without an outline.
+export fn getGlyphBitmapBoxSubpixel(font: *FontInfo, glyph: i32, scaleX: f32, scaleY: f32, shiftX: f32,
+    shiftY: f32) -> GlyphBox {
+    local box = GlyphBox {}
+    local out = GlyphBox {}
+    if getGlyphBox(font, glyph, &box) != 0 {
+        // move to integral bboxes (treating pixels as little squares, what pixels get touched)?
+        out.x0 = floorF(box.x0 as f32 * scaleX + shiftX) as i32
+        out.y0 = floorF((-box.y1) as f32 * scaleY + shiftY) as i32
+        out.x1 = iceil(box.x1 as f32 * scaleX + shiftX)
+        out.y1 = iceil((-box.y0) as f32 * scaleY + shiftY)
+    }
+    return out
+}
+
+export fn getGlyphBitmapBox(font: *FontInfo, glyph: i32, scaleX: f32, scaleY: f32) -> GlyphBox {
+    return getGlyphBitmapBoxSubpixel(font, glyph, scaleX, scaleY, 0.0, 0.0)
+}
+
+/// Renders a glyph into `output`, `outH` rows of `outStride` bytes that the caller owns. A glyph without an outline
+/// leaves it as it was.
+export fn makeGlyphBitmapSubpixel(info: *FontInfo, output: *u8, outW: i32, outH: i32, outStride: i32, scaleX: f32,
+    scaleY: f32, shiftX: f32, shiftY: f32, glyph: i32) {
+    local vertices = getGlyphShape(info, glyph)
+    local box = getGlyphBitmapBoxSubpixel(info, glyph, scaleX, scaleY, shiftX, shiftY)
+    local gbm = Bitmap { w: outW, h: outH, stride: outStride, pixels: output }
+
+    if gbm.w != 0 && gbm.h != 0 {
+        rasterize(&gbm, 0.35, &vertices, scaleX, scaleY, shiftX, shiftY, box.x0, box.y0, true)
+    }
+}
+
+fn hPrefilter(pixels: *u8, w: i32, h: i32, strideInBytes: i32, kernelWidth: i32) {
+    local buffer: [u8; 8] = [0; 8]
+    local safeW = w - kernelWidth
+    local row = pixels
+    for j in 0..h {
+        for k in 0..kernelWidth { buffer[k] = 0 }
+
+        local total: i32 = 0   // the sum of the window, never negative
+        local i: i32 = 0
+        while i <= safeW {
+            total += row[i] as i32 - buffer[i & OVER_MASK] as i32
+            buffer[(i + kernelWidth) & OVER_MASK] = row[i]
+            row[i] = (total / kernelWidth) as u8
+            i += 1
+        }
+
+        while i < w {
+            assert!(row[i] == 0, "truetype: the prefilter margin is not clear")
+            total -= buffer[i & OVER_MASK] as i32
+            row[i] = (total / kernelWidth) as u8
+            i += 1
+        }
+
+        row = &row[strideInBytes]
+    }
+}
+
+fn vPrefilter(pixels: *u8, w: i32, h: i32, strideInBytes: i32, kernelWidth: i32) {
+    local buffer: [u8; 8] = [0; 8]
+    local safeH = h - kernelWidth
+    local column = pixels
+    for j in 0..w {
+        for k in 0..kernelWidth { buffer[k] = 0 }
+
+        local total: i32 = 0
+        local i: i32 = 0
+        while i <= safeH {
+            total += column[i * strideInBytes] as i32 - buffer[i & OVER_MASK] as i32
+            buffer[(i + kernelWidth) & OVER_MASK] = column[i * strideInBytes]
+            column[i * strideInBytes] = (total / kernelWidth) as u8
+            i += 1
+        }
+
+        while i < h {
+            assert!(column[i * strideInBytes] == 0, "truetype: the prefilter margin is not clear")
+            total -= buffer[i & OVER_MASK] as i32
+            column[i * strideInBytes] = (total / kernelWidth) as u8
+            i += 1
+        }
+
+        column = &column[1]
+    }
+}
+
+fn oversampleShift(oversample: i32) -> f32 {
+    if oversample == 0 { return 0.0 }
+
+    // The prefilter is a box filter of width "oversample", which shifts phase by (oversample - 1)/2 pixels in
+    // oversampled space. We want to shift in the opposite direction to counter this.
+    return (-(oversample - 1)) as f32 / (2.0 * oversample as f32)
+}
+
+/// Renders a glyph oversampled and filters it. `output` has `outH` rows of `outStride` bytes, all zero, and belongs to
+/// the caller; the last `prefilterX - 1` columns and `prefilterY - 1` rows are the margin of the filter. The
+/// prefilters are 1 to `MAX_OVERSAMPLE`. The result is the shift (subX, subY) in pixels.
+export fn makeGlyphBitmapSubpixelPrefilter(info: *FontInfo, output: *u8, outW: i32, outH: i32, outStride: i32,
+    scaleX: f32, scaleY: f32, shiftX: f32, shiftY: f32, prefilterX: i32, prefilterY: i32, glyph: i32) -> (f32, f32) {
+    assert!(prefilterX <= MAX_OVERSAMPLE && prefilterY <= MAX_OVERSAMPLE, "truetype: oversampling above 8")
+    makeGlyphBitmapSubpixel(info, output, outW - (prefilterX - 1), outH - (prefilterY - 1), outStride, scaleX, scaleY,
+        shiftX, shiftY, glyph)
+
+    if prefilterX > 1 { hPrefilter(output, outW, outH, outStride, prefilterX) }
+
+    if prefilterY > 1 { vPrefilter(output, outW, outH, outStride, prefilterY) }
+
+    return (oversampleShift(prefilterX), oversampleShift(prefilterY))
+}
+
+@test fn theCeilingRoundsUpOnBothSides() {
+    assert!(iceil(1.5) == 2)
+    assert!(iceil(2.0) == 2)
+    assert!(iceil(-1.5) == -1)
+    assert!(iceil(-0.25) == 0)
+    assert!(iceil(0.0) == 0)
+}
+
+@test fn anOversamplingAboveTheLimitIsRefused() {
+    local info = FontInfo {}
+    local refused = false
+    try {
+        makeGlyphBitmapSubpixelPrefilter(&info, nil, 0, 0, 0, 1.0, 1.0, 0.0, 0.0, MAX_OVERSAMPLE + 1, 1, 0)
+    } catch e {
+        refused = true
+    }
+    assert!(refused)
+}
+
+@test fn thePrefilterSpreadsOnePixelOverItsKernel() {
+    local pixels: [u8; 4] = [200, 0, 0, 0]
+    hPrefilter(&pixels[0], 4, 1, 4, 2)
+    assert!(pixels[0] == 100 && pixels[1] == 100 && pixels[2] == 0 && pixels[3] == 0)
+}

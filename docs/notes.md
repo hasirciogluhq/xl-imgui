@@ -13,6 +13,8 @@ Seen with compiler v1.0.0-rc.32 and stdlib v2.3.4.
 - No SIMD vector types were found in the stdlib.
 - `std/collections/sort` has `sortUnstableSlice<T>(slice, cmp)`; `cmp` takes two `*T` and returns `i32`.
 - `#if debug` can stand inside a function body.
+- `xl test` runs inline tests only of modules reached from `index.xl`; for others use `xl test --test <file>`.
+- `std/math` `sqrt` in `f64`, narrowed to `f32`, matched `sqrtf` in the stb_truetype parity test.
 
 ## xl-window
 

@@ -16,6 +16,9 @@ jobs:
       run: |
         xl check src/index.xl
         xl test
+        # xl test reaches only what src/index.xl imports.
+        xl test --test src/stb/truetype.xl
         # The same output as Dear ImGui; test/parity/run.sh makes the .golden files from the C++ library.
         xl run test/parity/draw.xl | diff test/parity/draw.golden -
         xl run test/parity/rectpack.xl | diff test/parity/rectpack.golden -
+        xl run test/parity/truetype.xl | diff test/parity/truetype.golden -

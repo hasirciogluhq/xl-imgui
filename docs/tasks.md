@@ -17,7 +17,8 @@ Updated 2026-12-30. Stages are in [plan.md](plan.md).
 
 ## Next
 
-1. Font atlas and text: stb truetype and rectpack, drawn with the textures the renderer already takes.
+1. Font atlas and text: the stb ports are done (`src/stb/`, parity tested); next `ImFontAtlas`, `ImFontBaked`,
+   `ImFont` and text in the draw list, drawn with the textures the renderer already takes.
 2. The rest of the draw list: paths, rounding, lines, circles.
 3. Stage 1 as far as the context needs it: math, hash, storage.
 4. Context, input queue, ID, window, layout; then the button, which replaces the hand-made one of the example.
